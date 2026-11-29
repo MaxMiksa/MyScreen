@@ -136,7 +136,7 @@ Go 1.27.3 标准库 `crypto/internal/fips140/drbg` 的固定 32 MiB 可写静态
 
 优先保证功能，再做与风险相称的最小检查：`scripts/build.ps1 -Check` 覆盖冻结安装、前端 lint／构建、Go test／vet 与正式构建。涉及真实硬件时，先正常退出现用核心并确认颜色与亮度恢复，再独占运行显式验收入口；普通测试和浏览器预览不写真实显示器或音量。
 
-诊断输出放 `build/diagnostics/`；清理 `build/` 前检查现用进程和登录自启，保留它们指向的包。前端使用项目级共享 pnpm store；改变目录层级后重新安装依赖链接，不清共享缓存。保留用户配置、个人校准和共享依赖缓存；清理一次性临时文件。阶段完成后仅做必要验证，部署正式版，再提交并推送本轮改动；不夹带工作区其他未完成改动。已合并／过时 worktree 自动清理，托管 worktree 用归档工具；唯一主工作区保留。成功部署后由 scripts/Remove-OldPackages.ps1 将本地 build/packages 中超过最近 5 个的旧包移入回收站；清理前一次性核对所有目标位于包目录内且非运行／自启路径，未知目录不删除；不清理远端历史。真实设备的目标状态、错误、Warning 和唯一自启项应在每次部署后重新核对。界面准则见[产品说明](PRODUCT.md)，本次验证状态与未测边界见[状态说明](STATUS.md)。
+诊断输出放 `build/diagnostics/`；清理 `build/` 前检查现用进程和登录自启，保留它们指向的包。前端使用项目级共享 pnpm store；改变目录层级后重新安装依赖链接，不清共享缓存。保留用户配置、个人校准和共享依赖缓存；清理一次性临时文件。阶段完成后仅做必要验证，部署正式版，再提交并推送本轮改动；不夹带工作区其他未完成改动。已合并／过时 worktree 自动清理，托管 worktree 用归档工具；唯一主工作区保留。成功部署后由 scripts/Remove-OldPackages.ps1 将本地 build/packages 中超过最近 5 个的旧包移入回收站；清理前一次性核对所有目标位于包目录内且非运行／自启路径，未知目录不删除；不清理远端历史。Start11 开始菜单固定磁贴实际对应 `%APPDATA%\Microsoft\Internet Explorer\Quick Launch\User Pinned\StartMenu\MyScreen.lnk`（若同时存在 `Start Menu\Programs\MyScreen.lnk` 亦一并同步），部署时需将 `TargetPath` 与 `IconLocation=<exe>,0` 更新至当前正式版并刷新 Shell 图标。真实设备的目标状态、错误、Warning 和唯一自启项应在每次部署后重新核对。界面准则见[产品说明](PRODUCT.md)，本次验证状态与未测边界见[状态说明](STATUS.md)。
 
 全局下拉菜单复用 `frontend/src/components/ui/select.tsx` 的 Radix UI Select，浮层通过 Portal 避免设置内容区裁切，样式定义在 `index.css`。设置导航忽略 combobox／option 内的方向键，应用 Esc 让位于打开的菜单；组件关闭后恢复触发器焦点。
 
