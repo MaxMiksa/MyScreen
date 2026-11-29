@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import type { PointerEvent } from 'react'
 import { Popover } from 'radix-ui'
 import { Plus, Trash2, X, Sunrise, Sunset } from 'lucide-react'
@@ -10,6 +10,7 @@ import { moveScheduleNode, timeLabel, validSchedule, isSolarPoint, resolveSchedu
 import { useSolarTimes } from '@/lib/solar-times'
 import type { ScheduleNode } from '@/lib/schedule-edit'
 
+const currentMinute = () => { const now = new Date(); return now.getHours() * 60 + now.getMinutes() }
 type Editor = { key?: string; minute: number; scene: string; kind: 'fixed' | 'sunrise' | 'sunset'; offset: string }
 type Drag = { key: string; x: number; moved: boolean; minute: number; pointer: number }
 
@@ -23,8 +24,15 @@ export function ScheduleChart({ settings, snapshot, onChange, active, location, 
   const suppressClick = useRef(false)
   const [preview, setPreview] = useState<{ key: string; minute: number } | null>(null)
   const [hover, setHover] = useState<number | null>(null)
+  const [, setNowTick] = useState(0)
   const [editor, setEditor] = useState<Editor | null>(null)
   const [error, setError] = useState(false)
+  useEffect(() => {
+    if (!active) return
+    const timer = window.setInterval(() => setNowTick(tick => tick + 1), 15_000)
+    return () => window.clearInterval(timer)
+  }, [active])
+  const nowMinute = currentMinute()
   const { times, failed } = useSolarTimes(location, snapshot.SolarTimes, active)
   const resolved = useMemo(() => resolveSchedule(preview ? moveScheduleNode(settings.Schedule, preview.key, preview.minute) : settings.Schedule, times), [preview, settings.Schedule, times])
   const points = resolved.points
@@ -106,6 +114,9 @@ export function ScheduleChart({ settings, snapshot, onChange, active, location, 
           {[40, 105, 170].map(y => <line key={y} x1="0" x2="1440" y1={y} y2={y} stroke="var(--color-border)" />)}
           {valid && <><polyline points={curves.brightness} fill="none" stroke="var(--color-primary)" strokeWidth="2" vectorEffect="non-scaling-stroke" /><polyline points={curves.color} fill="none" stroke="var(--warm)" strokeWidth="2" vectorEffect="non-scaling-stroke" /></>}
         </svg>
+        <div className="schedule-now" aria-hidden="true" style={{ left: `${nowMinute / 1440 * 100}%` }}>
+          <span className="schedule-now-time" style={{ transform: `translateX(${nowMinute < 120 ? 0 : nowMinute > 1320 ? -100 : -50}%)` }}>{t('现在 {0}', timeLabel(nowMinute))}</span>
+        </div>
         <div className="schedule-cursor" data-visible={hover !== null || !!editor || !!preview} style={{ left: `${activeMinute / 1440 * 100}%` }}>
           <span className="schedule-hover-time" style={{ transform: `translateX(${activeMinute < 90 ? 0 : activeMinute > 1350 ? -100 : -50}%)` }}>{timeLabel(activeMinute)}</span>
           <Popover.Anchor asChild><span className="schedule-popover-anchor" /></Popover.Anchor>
