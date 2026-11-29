@@ -184,6 +184,11 @@ html:has(.scene-shell-root), .scene-shell-root { background: #07152b; }
 :lang(en) .settings-tabs [data-slot=button] { flex: 0 0 auto; }
 .settings-tabs [data-slot=button] { position: relative; flex: 0 0 auto; min-width: 0; height: var(--nav-focus-size); min-height: var(--nav-focus-size); padding: 0 15px; font-size: var(--text-sm); line-height: 1.25; font-weight: var(--font-weight-normal); }
 .scene-capsule-button[data-active=true] .scene-capsule-focus, .settings-tabs [data-slot=button][aria-selected=true] { color: #fff9eb; }
+.settings-tabs [data-slot=button]:focus-visible, .scene-capsule-button:focus-visible, .segmented-control button:focus-visible { outline: none; box-shadow: none; }
+.settings-tabs [data-slot=button]:focus-visible .nav-focus-indicator,
+.scene-capsule-button:focus-visible .nav-focus-indicator,
+.segmented-control button:focus-visible .segmented-control-thumb { outline: 2px solid #fff3d5; outline-offset: 2px; }
+.scene-capsule-button:not([data-active=true]):focus-visible .scene-capsule-focus { outline: 2px solid rgba(255,255,255,.88); outline-offset: 3px; }
 .nav-focus-indicator { position: absolute; inset: 0; border-radius: inherit; corner-shape: round; pointer-events: none; z-index: 0; background: linear-gradient(145deg,rgba(255,249,230,.20),rgba(255,249,230,.08)); box-shadow: inset 0 0 0 1.25px rgba(255,249,230,.68),0 0 10px #08141c18; }
 .nav-focus-label, .scene-capsule-focus > :not(.nav-focus-indicator) { position: relative; z-index: 1; }
 .settings-history { position: absolute; right: 0; bottom: 14px; display: flex; padding: 2px; border: 1px solid rgba(255,255,255,.24); border-radius: 999px; background: rgba(255,255,255,.04); }
