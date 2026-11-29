@@ -1,12 +1,13 @@
 # Project rules
 
-Windows display controller: brightness/color, scenes, schedules, focus and edge scrolling. Go/Wails 3, React/TypeScript, WebView2. One workspace; sole local branch: main.
+Windows display controller: brightness/color, scenes, schedules, focus, edge scrolling. Go/Wails 3, React/TypeScript, WebView2. One workspace, main only.
 
-Docs: README.md (English default), README.zh-CN.md (Chinese); docs/PRODUCT.md (behavior/design), DEVELOPMENT.md (build/architecture), STATUS.md (verified/open items).
+Docs: README.md (default English), README.zh-CN.md; docs/{PRODUCT,DEVELOPMENT,STATUS}.md.
 
-- Reply concisely in Chinese. Update docs before/after; retain current guidance only. Keep this file under 500 tokens. After each completed stage: minimal checks, deploy production, commit and push. Recycle obsolete/merged worktrees; retain five newest local packages after deployment, protecting running/startup paths.
-- Go sources at root; internal/{win32,audio,desktop,domain,startup}; frontend/ for UI; scripts/build.ps1 is the build entry. build/ holds generated output and the active package: check running/self-start paths before cleanup. No legacy stack or separate lab.
-- Substantial UI changes require approved visuals; reuse components. Approved 16:9 cinematic stage: four clean full-page original images without baked text or UI, material-glass controls (no backdrop blur), compact round scene capsule morphing into a wide glass settings overlay; five compact bottom tabs (Now first), right-aligned undo/redo, autosave, no top chrome/collapse arrow. Noto Sans/SC bundled fonts. Arrow/WASD navigation; Esc collapses then closes to tray. Keep the window 16:9 during initial sizing and resize. Test proportionately; recycle obsolete files. Preserve live settings, calibration and shared caches.
+- Reply concisely in Chinese. Update docs before/after; keep current guidance only and this file under 500 tokens. After each completed stage: minimal checks, deploy production, commit and push. Recycle obsolete/merged worktrees; keep five newest packages and protect running/startup paths.
+- On each production deployment, pin or update MyScreen in the Start11 Start menu. Verify one pin opens the panel from the current release EXE (no arguments); replace stale MyScreen/MonitorsFocus pins only. Leave startup and unrelated pins alone.
+- Go at root and internal/{win32,audio,desktop,domain,startup}; UI in frontend/. Build via scripts/build.ps1; build/ holds outputs and the active package. No legacy stack or separate lab.
+- Substantial UI changes need approved visuals; reuse components. Segmented controls slide their active indicator. 16:9 at launch/resize: four original full-page images without baked text/UI; material glass without backdrop blur; round scene capsule morphs into wide glass settings overlay. Five compact bottom tabs (Now first), undo/redo at right, autosave, no top chrome/collapse arrow. Bundle Noto Sans/SC. Arrows/WASD navigate; Esc collapses then closes to tray. Test proportionately, recycle obsolete files; preserve live settings, calibration, shared caches.
 - Validate bridge origins/actions; no general execution or production Node/business HTTP backend.
 - Serialize hardware; timeout is not cancellation. Drain before release and report errors. Write/restore only identified physical-console devices; RDP capture isolation remains unverified.
 - Gamma: preserve verified originals and newer external colors; reject HDR/uncertain identity. Compensation only for calibrated internal panels; separate normal/backlight targets and pair curves. Withdraw compensation before color restore/failure/exit. Never default personal calibration.

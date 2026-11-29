@@ -11,6 +11,7 @@ import { Plus, Trash2, RefreshCw, RotateCcw, Undo2, Redo2, Check, LoaderCircle, 
 import { Button } from '@/components/ui/button'
 import { Switch } from '@/components/ui/switch'
 import { Select } from '@/components/ui/select'
+import { SegmentedControl } from '@/components/ui/segmented-control'
 import type { WeatherSearchDraft } from '@/components/weather-settings'
 import { previewSky } from '@/lib/sky-preference'
 import type { StageKey } from '@/components/scene-panel'
@@ -95,22 +96,16 @@ export function SettingsEditor({ initialCitySearch, open, close, snapshot, send,
       <ScheduleChart active={open} location={solarLocation} chooseCity={chooseCity} settings={draft} snapshot={snapshot} onChange={points => change(s => { s.Schedule = points; if (solarLocation && points.some(p => p.TimeKind === 'sunrise' || p.TimeKind === 'sunset')) s.SolarLocation = solarLocation })} />
       <div className="actions schedule-actions">
         <div className="schedule-enable"><label htmlFor="schedule">{t('自动渐变')}</label><Switch id="schedule" checked={draft.ScheduleEnabled} onCheckedChange={on => change(s => { s.ScheduleEnabled = on })} /></div>
-        <div className="transition-mode" role="radiogroup" aria-label={t('渐变时机')} onKeyDown={e => {
-          const modes = ['before', 'center', 'after'] as const
-          const step = e.key === 'ArrowRight' || e.key === 'ArrowDown' ? 1 : e.key === 'ArrowLeft' || e.key === 'ArrowUp' ? -1 : 0
-          if (!step) return
-          e.preventDefault()
-          const next = modes[(modes.indexOf(transitionMode) + step + modes.length) % modes.length]
-          change(s => { s.ScheduleTransitionMode = next })
-          const buttons = e.currentTarget.querySelectorAll<HTMLButtonElement>('[role=radio]')
-          buttons[modes.indexOf(next)]?.focus()
-        }}>
-          {(['before', 'center', 'after'] as const).map(mode => (
-            <button key={mode} type="button" role="radio" aria-checked={transitionMode === mode} tabIndex={transitionMode === mode ? 0 : -1} onClick={() => change(s => { s.ScheduleTransitionMode = mode })}>
-              {t(mode === 'before' ? '提前' : mode === 'center' ? '居中' : '延后')}
-            </button>
-          ))}
-        </div>
+        <SegmentedControl
+          value={transitionMode}
+          onValueChange={mode => change(s => { s.ScheduleTransitionMode = mode })}
+          label={t('渐变时机')}
+          options={[
+            { value: 'before', label: t('提前') },
+            { value: 'center', label: t('居中') },
+            { value: 'after', label: t('延后') },
+          ]}
+        />
         <div className="global-transition"><input aria-label={t('渐变时长（分钟）')} type="number" min={0} max={1440} placeholder="—" value={mixedTransition ? '' : transitionMinutes} onChange={e => { const minutes = e.target.valueAsNumber; if (!Number.isInteger(minutes) || minutes < 0 || minutes > 1440) return; change(s => { s.ScheduleTransitionMinutes = minutes; s.Schedule.forEach(point => { point.TransitionMinutes = minutes }) }) }} /><span>{t('分钟')}</span></div>
       </div>
     </>}
