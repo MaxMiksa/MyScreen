@@ -29,6 +29,9 @@ func Validate(s Settings) error {
 	if v := s.ScheduleTransitionMinutes; v != nil && (*v < 0 || *v > 1440) {
 		return fmt.Errorf("schedule transition must be 0–1440 minutes")
 	}
+	if s.ScheduleTransitionMode != "" && s.ScheduleTransitionMode != "after" && s.ScheduleTransitionMode != "before" && s.ScheduleTransitionMode != "center" {
+		return fmt.Errorf("unsupported schedule transition mode %q", s.ScheduleTransitionMode)
+	}
 	if err := validateBinding(s.Linked, s.LinkWeights); err != nil {
 		return err
 	}
@@ -110,7 +113,7 @@ func Validate(s Settings) error {
 		if gap == 0 {
 			gap = 1440
 		}
-		if !solar && p.TransitionMinutes > gap {
+		if !solar && (s.ScheduleTransitionMode == "" || s.ScheduleTransitionMode == "after") && p.TransitionMinutes > gap {
 			return fmt.Errorf("transition overlaps the next node")
 		}
 	}

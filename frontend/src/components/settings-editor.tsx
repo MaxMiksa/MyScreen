@@ -58,6 +58,7 @@ export function SettingsEditor({ initialCitySearch, open, close, snapshot, send,
   const { stage: stageStyle, bar: barStyle } = draft.appearance
   const mixedTransition = draft.ScheduleTransitionMinutes == null && new Set(draft.Schedule.map(point => point.TransitionMinutes)).size > 1
   const transitionMinutes = draft.ScheduleTransitionMinutes ?? draft.Schedule[0]?.TransitionMinutes ?? 30
+  const transitionMode = draft.ScheduleTransitionMode ?? 'after'
   useImperativeHandle(ref, () => ({ flush: () => flush(), chooseWeatherLocation: () => { setPage('general'); setSkyOpen(false); setWeatherSearch(value => ({ ...value, editing: true })) } }), [flush])
   useEffect(() => { setLanguage(draft.Language ?? 'system') }, [draft.Language, setLanguage])
   useEffect(() => {
@@ -70,7 +71,7 @@ export function SettingsEditor({ initialCitySearch, open, close, snapshot, send,
     function onKey(event: KeyboardEvent) {
       if (event.defaultPrevented || event.isComposing || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return
       const target = event.target as HTMLElement | null
-      if (target?.closest('input, select, textarea, [role=slider], [role=switch], [role=combobox], [role=option], [contenteditable=true]')) return
+      if (target?.closest('input, select, textarea, [role=slider], [role=switch], [role=radiogroup], [role=combobox], [role=option], [contenteditable=true]')) return
       if (['ArrowDown', 's', 'S'].includes(event.key)) { event.preventDefault(); close(); return }
       if (['ArrowLeft', 'ArrowRight', 'a', 'A', 'd', 'D'].includes(event.key)) {
         event.preventDefault()
@@ -92,7 +93,26 @@ export function SettingsEditor({ initialCitySearch, open, close, snapshot, send,
     </>}
     {page === 'schedule' && <>
       <ScheduleChart active={open} location={solarLocation} chooseCity={chooseCity} settings={draft} snapshot={snapshot} onChange={points => change(s => { s.Schedule = points; if (solarLocation && points.some(p => p.TimeKind === 'sunrise' || p.TimeKind === 'sunset')) s.SolarLocation = solarLocation })} />
-      <div className="actions schedule-actions"><div className="schedule-enable"><label htmlFor="schedule">{t('自动渐变')}</label><Switch id="schedule" checked={draft.ScheduleEnabled} onCheckedChange={on => change(s => { s.ScheduleEnabled = on })} /></div><div className="global-transition"><input aria-label={t('渐变时长（分钟）')} type="number" min={0} max={1440} placeholder="—" value={mixedTransition ? '' : transitionMinutes} onChange={e => { const minutes = e.target.valueAsNumber; if (!Number.isInteger(minutes) || minutes < 0 || minutes > 1440) return; change(s => { s.ScheduleTransitionMinutes = minutes; s.Schedule.forEach(point => { point.TransitionMinutes = minutes }) }) }} /><span>{t('分钟')}</span></div></div>
+      <div className="actions schedule-actions">
+        <div className="schedule-enable"><label htmlFor="schedule">{t('自动渐变')}</label><Switch id="schedule" checked={draft.ScheduleEnabled} onCheckedChange={on => change(s => { s.ScheduleEnabled = on })} /></div>
+        <div className="transition-mode" role="radiogroup" aria-label={t('渐变时机')} onKeyDown={e => {
+          const modes = ['before', 'center', 'after'] as const
+          const step = e.key === 'ArrowRight' || e.key === 'ArrowDown' ? 1 : e.key === 'ArrowLeft' || e.key === 'ArrowUp' ? -1 : 0
+          if (!step) return
+          e.preventDefault()
+          const next = modes[(modes.indexOf(transitionMode) + step + modes.length) % modes.length]
+          change(s => { s.ScheduleTransitionMode = next })
+          const buttons = e.currentTarget.querySelectorAll<HTMLButtonElement>('[role=radio]')
+          buttons[modes.indexOf(next)]?.focus()
+        }}>
+          {(['before', 'center', 'after'] as const).map(mode => (
+            <button key={mode} type="button" role="radio" aria-checked={transitionMode === mode} tabIndex={transitionMode === mode ? 0 : -1} onClick={() => change(s => { s.ScheduleTransitionMode = mode })}>
+              {t(mode === 'before' ? '提前' : mode === 'center' ? '居中' : '延后')}
+            </button>
+          ))}
+        </div>
+        <div className="global-transition"><input aria-label={t('渐变时长（分钟）')} type="number" min={0} max={1440} placeholder="—" value={mixedTransition ? '' : transitionMinutes} onChange={e => { const minutes = e.target.valueAsNumber; if (!Number.isInteger(minutes) || minutes < 0 || minutes > 1440) return; change(s => { s.ScheduleTransitionMinutes = minutes; s.Schedule.forEach(point => { point.TransitionMinutes = minutes }) }) }} /><span>{t('分钟')}</span></div>
+      </div>
     </>}
     {page === 'scenes' && <>
       <div className="scene-edit-list"><SortableList items={draft.Scenes} getKey={scene => scene.Id} getLabel={(scene) => t('调整场景「{0}」的顺序', sceneName(scene))} onReorder={scenes => change(s => { s.Scenes = scenes })}>

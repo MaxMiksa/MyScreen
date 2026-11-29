@@ -184,19 +184,15 @@ func evaluateSolarPlan(s Settings, now time.Time, cache *SolarCache) *PlanResult
 	if index > 0 {
 		prior = events[index-1]
 	}
-	result := &PlanResult{StartsAt: current.at, NextAt: next.at, Progress: 1}
-	for _, scene := range s.Scenes {
-		if scene.Id == current.point.SceneId {
-			result.Scene = scene
-		}
-		if scene.Id == prior.point.SceneId {
-			result.Prior = scene
-		}
+	afterNext := planNode{at: next.at.AddDate(0, 0, 1), point: next.point}
+	if index+2 < len(events) {
+		afterNext = planNode{at: events[index+2].at, point: events[index+2].point}
 	}
-	duration := min(float64(current.point.TransitionMinutes), next.at.Sub(current.at).Minutes())
-	if duration > 0 {
-		fraction := min(max(now.Sub(current.at).Minutes()/duration, 0), 1)
-		result.Progress = fraction * fraction * (3 - 2*fraction)
-	}
-	return result
+	return evaluateTransitionWindow(
+		s, now,
+		planNode{at: prior.at, point: prior.point},
+		planNode{at: current.at, point: current.point},
+		planNode{at: next.at, point: next.point},
+		afterNext,
+	)
 }

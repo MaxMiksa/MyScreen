@@ -6,7 +6,7 @@ import { Button } from './ui/button'
 import { Select } from './ui/select'
 import { useI18n } from '@/lib/i18n-context'
 import type { Settings, Snapshot, SolarLocation } from '@/lib/control'
-import { moveScheduleNode, timeLabel, validSchedule, isSolarPoint, resolveSchedule, solarMinute } from '@/lib/schedule-edit'
+import { moveScheduleNode, timeLabel, validSchedule, isSolarPoint, resolveSchedule, solarMinute, evaluateScheduleSample } from '@/lib/schedule-edit'
 import { useSolarTimes } from '@/lib/solar-times'
 import type { ScheduleNode } from '@/lib/schedule-edit'
 
@@ -29,6 +29,7 @@ export function ScheduleChart({ settings, snapshot, onChange, active, location, 
   const resolved = useMemo(() => resolveSchedule(preview ? moveScheduleNode(settings.Schedule, preview.key, preview.minute) : settings.Schedule, times), [preview, settings.Schedule, times])
   const points = resolved.points
 
+  const transitionMode = settings.ScheduleTransitionMode ?? 'after'
   const display = snapshot.Displays.find(d => d.CanAdjustColor) ?? snapshot.Displays[0]
   const displayId = display?.Id
   const canAdjustColor = display?.CanAdjustColor
@@ -37,15 +38,10 @@ export function ScheduleChart({ settings, snapshot, onChange, active, location, 
     const brightness: string[] = [], color: string[] = []
     if (valid && displayId) for (let minute = 0; minute <= 1440; minute += 2) {
       const time = minute % 1440
-      let index = points.findLastIndex(p => p.MinuteOfDay <= time)
-      if (index < 0) index = points.length - 1
-      const point = points[index], prior = points[(index + points.length - 1) % points.length]
-      const target = settings.Scenes.find(s => s.Id === point.SceneId)?.Targets[displayId]
-      const from = settings.Scenes.find(s => s.Id === prior.SceneId)?.Targets[displayId] ?? target
+      const { fromSceneId, toSceneId, blend } = evaluateScheduleSample(points, time, transitionMode)
+      const target = settings.Scenes.find(s => s.Id === toSceneId)?.Targets[displayId]
+      const from = settings.Scenes.find(s => s.Id === fromSceneId)?.Targets[displayId] ?? target
       if (!target || !from) continue
-      const elapsed = (time - point.MinuteOfDay + 1440) % 1440
-      const progress = point.TransitionMinutes === 0 ? 1 : Math.min(1, elapsed / point.TransitionMinutes)
-      const blend = progress * progress * (3 - 2 * progress)
       brightness.push(`${minute},${170 - (from.Brightness + (target.Brightness - from.Brightness) * blend) * 1.3}`)
       if (canAdjustColor) {
         const k = (from.Kelvin ?? 6500) + ((target.Kelvin ?? 6500) - (from.Kelvin ?? 6500)) * blend
@@ -53,7 +49,7 @@ export function ScheduleChart({ settings, snapshot, onChange, active, location, 
       }
     }
     return { brightness: brightness.join(' '), color: color.join(' ') }
-  }, [valid, points, settings.Scenes, displayId, canAdjustColor])
+  }, [valid, points, settings.Scenes, displayId, canAdjustColor, transitionMode])
   function minuteAt(clientX: number) {
     const rect = plot.current!.getBoundingClientRect()
     return Math.max(0, Math.min(1439, Math.round((clientX - rect.left) / rect.width * 1440)))
@@ -73,7 +69,7 @@ export function ScheduleChart({ settings, snapshot, onChange, active, location, 
     suppressClick.current = cancelled || active.moved
     if (cancelled || !active.moved) return
     const next = moveScheduleNode(settings.Schedule, active.key, active.minute)
-    if (validSchedule(next)) {
+    if (validSchedule(next, transitionMode)) {
       const old = settings.Schedule.find(p => p.key === active.key)
       if (old && (isSolarPoint(old) || old.MinuteOfDay !== active.minute)) onChange(next)
       setError(false)
@@ -88,7 +84,7 @@ export function ScheduleChart({ settings, snapshot, onChange, active, location, 
     const next = editor.key
       ? settings.Schedule.map(p => p.key === editor.key ? { ...p, ...timing, SceneId: scene } : p)
       : [...settings.Schedule, { key: crypto.randomUUID(), ...timing, SceneId: scene, TransitionMinutes: duration }]
-    if (!validSchedule(next)) { setError(true); return }
+    if (!validSchedule(next, transitionMode)) { setError(true); return }
     onChange(next.sort((a, b) => a.MinuteOfDay - b.MinuteOfDay))
     setEditor(null); setError(false)
   }
@@ -125,7 +121,7 @@ export function ScheduleChart({ settings, snapshot, onChange, active, location, 
               event.stopPropagation(); event.preventDefault()
               if (event.key === 'Escape') { drag.current = null; suppressClick.current = true; setPreview(null); return }
               const next = moveScheduleNode(settings.Schedule, point.key, Math.max(0, Math.min(1439, point.MinuteOfDay + (event.key === 'ArrowLeft' ? -1 : 1) * (event.shiftKey ? 10 : 1))))
-              if (validSchedule(next)) { onChange(next); setError(false) } else setError(true)
+              if (validSchedule(next, transitionMode)) { onChange(next); setError(false) } else setError(true)
             }}
             onPointerDown={event => {
               if (event.button !== 0) return
@@ -145,7 +141,7 @@ export function ScheduleChart({ settings, snapshot, onChange, active, location, 
       </div>
       <div className="schedule-time-axis" aria-hidden="true">{[0, 6, 12, 18, 24].map(h => <span key={h} style={{ left: `${h / 24 * 100}%`, transform: `translateX(${h === 0 ? 0 : h === 24 ? -100 : -50}%)` }}>{String(h).padStart(2, '0')}:00</span>)}</div>
       {resolved.adjusted && !editor && <p className="schedule-feedback" role="status">{t('当天渐变已按节点间隔缩短；同分钟优先固定时间。')}</p>}
-      {(error || !validSchedule(settings.Schedule)) && !editor && <p className="schedule-feedback" role="status">{t('时间点重复或渐变重叠，请调整时间或缩短渐变时长。')}</p>}
+      {(error || !validSchedule(settings.Schedule, transitionMode)) && !editor && <p className="schedule-feedback" role="status">{t('时间点重复或渐变重叠，请调整时间或缩短渐变时长。')}</p>}
     </div>
     {editor && <Popover.Portal><Popover.Content data-dismiss-region="settings" className="schedule-popover glass-select-content" side="right" align="center" sideOffset={18} collisionPadding={20}
       aria-label={t(editor.key ? '编辑时间点' : '添加时间点')} onEscapeKeyDown={event => { event.stopPropagation() }} onCloseAutoFocus={event => { event.preventDefault(); addButton.current?.focus({ preventScroll: true }) }}
@@ -162,7 +158,7 @@ export function ScheduleChart({ settings, snapshot, onChange, active, location, 
       </>}
       <Select aria-label={t('时间点场景')} value={editor.scene} onValueChange={scene => setEditor({ ...editor, scene })} options={settings.Scenes.map(scene => ({ value: scene.Id, label: sceneName(scene) }))} />
       {error && <p role="status">{t('时间点重复或渐变重叠，请调整时间或缩短渐变时长。')}</p>}
-      <div className="schedule-popover-actions">{editor.key && <Button variant="ghost" size="icon" aria-label={t('删除时间点')} onClick={() => { const next = settings.Schedule.filter(p => p.key !== editor.key); if (!validSchedule(next)) { setError(true); return } onChange(next); setEditor(null); setError(false) }}><Trash2 /></Button>}<Button variant="outline" disabled={!editor.scene || (editor.kind !== 'fixed' && (!location || !validOffset))} onClick={() => save()}>{t('确定')}</Button></div>
+      <div className="schedule-popover-actions">{editor.key && <Button variant="ghost" size="icon" aria-label={t('删除时间点')} onClick={() => { const next = settings.Schedule.filter(p => p.key !== editor.key); if (!validSchedule(next, transitionMode)) { setError(true); return } onChange(next); setEditor(null); setError(false) }}><Trash2 /></Button>}<Button variant="outline" disabled={!editor.scene || (editor.kind !== 'fixed' && (!location || !validOffset))} onClick={() => save()}>{t('确定')}</Button></div>
     </Popover.Content></Popover.Portal>}
   </Popover.Root>
 }

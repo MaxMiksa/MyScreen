@@ -1,4 +1,4 @@
-import type { PlanPoint, SolarTimes } from './control'
+import type { PlanPoint, ScheduleTransitionMode, SolarTimes } from './control'
 
 export type ScheduleNode = PlanPoint & { key: ReturnType<typeof crypto.randomUUID> }
 export const timeLabel = (minute: number) => `${String(Math.floor(minute / 60)).padStart(2, '0')}:${String(minute % 60).padStart(2, '0')}`
@@ -6,7 +6,7 @@ export const timeLabel = (minute: number) => `${String(Math.floor(minute / 60)).
 export const isSolarPoint = (point: PlanPoint) => point.TimeKind === 'sunrise' || point.TimeKind === 'sunset'
 
 // Mixed solar schedules shorten effective transitions, without changing drafts.
-export function validSchedule(points: PlanPoint[]) {
+export function validSchedule(points: PlanPoint[], mode: ScheduleTransitionMode = 'after') {
   if (points.some(point => point.TimeKind && !['fixed', 'sunrise', 'sunset'].includes(point.TimeKind))) return false
   if (points.some(point => !Number.isInteger(point.MinuteOfDay) || point.MinuteOfDay < 0 || point.MinuteOfDay >= 1440 || !Number.isInteger(point.TransitionMinutes) || point.TransitionMinutes < 0 || point.TransitionMinutes > 1440 || !Number.isInteger(point.OffsetMinutes ?? 0) || Math.abs(point.OffsetMinutes ?? 0) > 720 || (!isSolarPoint(point) && !!point.OffsetMinutes))) return false
   if (points.some(isSolarPoint)) {
@@ -16,7 +16,7 @@ export function validSchedule(points: PlanPoint[]) {
   const sorted = [...points].sort((a, b) => a.MinuteOfDay - b.MinuteOfDay)
   return sorted.every((point, i) => Number.isInteger(point.MinuteOfDay) && point.MinuteOfDay >= 0 && point.MinuteOfDay < 1440 &&
     (i === 0 || sorted[i - 1].MinuteOfDay !== point.MinuteOfDay) && point.TransitionMinutes >= 0 &&
-    point.TransitionMinutes <= ((sorted[(i + 1) % sorted.length].MinuteOfDay - point.MinuteOfDay + 1440) % 1440 || 1440))
+    (mode !== 'after' || point.TransitionMinutes <= ((sorted[(i + 1) % sorted.length].MinuteOfDay - point.MinuteOfDay + 1440) % 1440 || 1440)))
 }
 
 export function moveScheduleNode(points: ScheduleNode[], key: string, minute: number) {
@@ -55,3 +55,39 @@ export function resolveSchedule(nodes: ScheduleNode[], times: SolarTimes | null)
   return { points: effective, unresolved, merged, adjusted: shortened || points.length !== sorted.length }
 }
 function priority(point: PlanPoint) { return !isSolarPoint(point) ? 0 : point.TimeKind === 'sunrise' ? 1 : 2 }
+
+function transitionWindow(mode: ScheduleTransitionMode, prevAt: number, at: number, nextAt: number, minutes: number): [number, number] {
+  if (minutes <= 0) return [at, at]
+  if (mode === 'before') return [Math.max(prevAt, at - minutes), at]
+  if (mode === 'center') {
+    const half = minutes / 2
+    return [at - Math.min(half, (at - prevAt) / 2), at + Math.min(half, (nextAt - at) / 2)]
+  }
+  return [at, Math.min(nextAt, at + minutes)]
+}
+
+export function evaluateScheduleSample(points: PlanPoint[], minute: number, mode: ScheduleTransitionMode = 'after') {
+  if (points.length === 1) return { fromSceneId: points[0].SceneId, toSceneId: points[0].SceneId, blend: 1 }
+  let index = points.findLastIndex(p => p.MinuteOfDay <= minute)
+  const wrapped = index < 0
+  if (wrapped) index = points.length - 1
+  const m = wrapped ? minute + 1440 : minute
+  const cur = points[index], curAt = cur.MinuteOfDay
+  const prev = points[(index - 1 + points.length) % points.length]
+  const prevAt = curAt - ((curAt - prev.MinuteOfDay + 1440) % 1440 || 1440)
+  const next = points[(index + 1) % points.length]
+  const nextAt = curAt + ((next.MinuteOfDay - curAt + 1440) % 1440 || 1440)
+  const afterNext = points[(index + 2) % points.length]
+  const afterNextAt = nextAt + ((afterNext.MinuteOfDay - next.MinuteOfDay + 1440) % 1440 || 1440)
+
+  const [curStart, curEnd] = transitionWindow(mode, prevAt, curAt, nextAt, cur.TransitionMinutes)
+  const [nextStart, nextEnd] = transitionWindow(mode, curAt, nextAt, afterNextAt, next.TransitionMinutes)
+  const inNext = m >= nextStart
+  const [winStart, winEnd] = inNext ? [nextStart, nextEnd] : [curStart, curEnd]
+  const progress = winEnd > winStart ? Math.min(1, Math.max(0, (m - winStart) / (winEnd - winStart))) : 1
+  return {
+    fromSceneId: inNext ? cur.SceneId : prev.SceneId,
+    toSceneId: inNext ? next.SceneId : cur.SceneId,
+    blend: progress * progress * (3 - 2 * progress),
+  }
+}

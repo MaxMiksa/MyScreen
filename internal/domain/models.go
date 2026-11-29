@@ -29,6 +29,7 @@ type Settings struct {
 	ScheduleEnabled                   bool
 	SolarLocation                     *SolarLocation `json:",omitempty"`
 	ScheduleTransitionMinutes         *int           `json:",omitempty"`
+	ScheduleTransitionMode            string         `json:",omitempty"`
 	LaunchOnStartup                   bool
 	WindowShortcut                    WindowShortcut
 	TopEdgeBrightnessEnabled          bool

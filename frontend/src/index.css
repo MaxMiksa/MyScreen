@@ -236,6 +236,10 @@ html:has(.scene-shell-root), .scene-shell-root { background: #07152b; }
 
 
 .schedule-enable { padding: 4px 10px; border: 1px solid rgba(255,255,255,.20); border-radius: 999px; background: rgba(255,255,255,.035); }
+.transition-mode { display: inline-flex; align-items: center; gap: 2px; padding: 3px; border: 1px solid rgba(255,255,255,.20); border-radius: 999px; background: rgba(255,255,255,.035); }
+.transition-mode button { min-height: 28px; padding: 0 12px; border: 0; border-radius: 999px; background: transparent; color: rgba(255,249,235,.72); font-size: var(--text-sm); line-height: 1; white-space: nowrap; cursor: pointer; transition: background .15s, color .15s; }
+.transition-mode button:hover { color: #fff9eb; background: rgba(255,255,255,.08); }
+.transition-mode button[aria-checked=true] { background: rgba(255,245,223,.22); color: #fff9eb; }
 .global-transition { display: flex; align-items: center; gap: 7px; }
 .settings-float .global-transition input { width: 58px; text-align: center; }
 

@@ -29,8 +29,8 @@ func evaluatePlan(s Settings, now time.Time, cache *SolarCache) *PlanResult {
 	if !s.ScheduleEnabled || len(s.Schedule) == 0 {
 		return nil
 	}
-	var current, previous PlanPoint
-	var startsAt, nextAt, priorAt time.Time
+	var current, previous, nextNode, afterNext PlanPoint
+	var startsAt, nextAt, priorAt, afterNextAt time.Time
 	for _, p := range s.Schedule {
 		at := nodeOnDate(now, p.MinuteOfDay)
 		prev, next := at, at
@@ -44,7 +44,7 @@ func evaluatePlan(s Settings, now time.Time, cache *SolarCache) *PlanResult {
 			startsAt, current = prev, p
 		}
 		if nextAt.IsZero() || next.Before(nextAt) {
-			nextAt = next
+			nextAt, nextNode = next, p
 		}
 	}
 	for _, p := range s.Schedule {
@@ -55,21 +55,82 @@ func evaluatePlan(s Settings, now time.Time, cache *SolarCache) *PlanResult {
 		if priorAt.IsZero() || at.After(priorAt) {
 			priorAt, previous = at, p
 		}
+		after := nodeOnDate(nextAt, p.MinuteOfDay)
+		if !after.After(nextAt) {
+			after = nodeOnDate(nextAt.AddDate(0, 0, 1), p.MinuteOfDay)
+		}
+		if afterNextAt.IsZero() || after.Before(afterNextAt) {
+			afterNextAt, afterNext = after, p
+		}
 	}
-	r := &PlanResult{StartsAt: startsAt, NextAt: nextAt, Progress: 1}
+	return evaluateTransitionWindow(
+		s, now,
+		planNode{at: priorAt, point: previous},
+		planNode{at: startsAt, point: current},
+		planNode{at: nextAt, point: nextNode},
+		planNode{at: afterNextAt, point: afterNext},
+	)
+}
+
+type planNode struct {
+	at    time.Time
+	point PlanPoint
+}
+
+func evaluateTransitionWindow(s Settings, now time.Time, prior, current, next, afterNext planNode) *PlanResult {
+	mode := s.ScheduleTransitionMode
+	curStart, curEnd := transitionWindow(mode, prior.at, current.at, next.at, current.point.TransitionMinutes)
+	nextStart, nextEnd := transitionWindow(mode, current.at, next.at, afterNext.at, next.point.TransitionMinutes)
+
+	fromNode, toNode := prior, current
+	winStart, winEnd := curStart, curEnd
+	resStart, resNext := curStart, nextStart
+	if !now.Before(nextStart) {
+		afterStart, _ := transitionWindow(mode, next.at, afterNext.at, afterNext.at.AddDate(0, 0, 1), afterNext.point.TransitionMinutes)
+		fromNode, toNode = current, next
+		winStart, winEnd = nextStart, nextEnd
+		resStart, resNext = nextStart, afterStart
+	}
+	r := &PlanResult{StartsAt: resStart, NextAt: resNext, Progress: 1}
 	for _, scene := range s.Scenes {
-		if scene.Id == current.SceneId {
+		if scene.Id == toNode.point.SceneId {
 			r.Scene = scene
 		}
-		if scene.Id == previous.SceneId {
+		if scene.Id == fromNode.point.SceneId {
 			r.Prior = scene
 		}
 	}
-	if current.TransitionMinutes > 0 {
-		t := min(max(now.Sub(startsAt).Minutes()/float64(current.TransitionMinutes), 0), 1)
+	if winEnd.After(winStart) {
+		t := min(max(now.Sub(winStart).Seconds()/winEnd.Sub(winStart).Seconds(), 0), 1)
 		r.Progress = t * t * (3 - 2*t)
 	}
 	return r
+}
+
+func transitionWindow(mode string, prevAt, at, nextAt time.Time, minutes int) (time.Time, time.Time) {
+	if minutes <= 0 {
+		return at, at
+	}
+	dur := time.Duration(minutes) * time.Minute
+	switch mode {
+	case "before":
+		start := at.Add(-dur)
+		if start.Before(prevAt) {
+			start = prevAt
+		}
+		return start, at
+	case "center":
+		half := dur / 2
+		leftMax := at.Sub(prevAt) / 2
+		rightMax := nextAt.Sub(at) / 2
+		return at.Add(-min(half, leftMax)), at.Add(min(half, rightMax))
+	default:
+		end := at.Add(dur)
+		if end.After(nextAt) {
+			end = nextAt
+		}
+		return at, end
+	}
 }
 
 func nodeOnDate(day time.Time, minute int) time.Time {
