@@ -1,6 +1,6 @@
 import { useI18n } from '@/lib/i18n-context'
 import type { Page, Language } from '@/lib/i18n'
-import { lazy, Suspense, useEffect, useImperativeHandle, useRef, useState } from 'react'
+import { useEffect, useImperativeHandle, useRef, useState } from 'react'
 import type { Ref } from 'react'
 import { motion } from 'motion/react'
 import { pageLabels } from '@/lib/i18n'
@@ -12,7 +12,9 @@ import { Button } from '@/components/ui/button'
 import { Switch } from '@/components/ui/switch'
 import { Select } from '@/components/ui/select'
 import { SegmentedControl } from '@/components/ui/segmented-control'
+import { WeatherSettings } from '@/components/weather-settings'
 import type { WeatherSearchDraft } from '@/components/weather-settings'
+import { SkySettingsEditor } from '@/components/sky-settings'
 import { previewSky } from '@/lib/sky-preference'
 import type { StageKey } from '@/components/scene-panel'
 import { SortableList } from '@/components/sortable-list'
@@ -21,9 +23,6 @@ import { DisplayRow, Level } from './display-controls'
 import type { Send } from '@/App'
 import { captureBehavior, defaultWindowShortcut } from '@/lib/control'
 import type { Display, EdgeWheelModifier, Snapshot } from '@/lib/control'
-
-const WeatherSettings = lazy(() => import('./weather-settings').then(module => ({ default: module.WeatherSettings })))
-const SkySettingsEditor = lazy(() => import('./sky-settings').then(module => ({ default: module.SkySettingsEditor })))
 
 export type SettingsEditorHandle = { flush: () => Promise<boolean>; chooseWeatherLocation: () => void }
 const tabs = ['displays', 'scenes', 'schedule', 'focus', 'general'] as const
@@ -86,7 +85,7 @@ export function SettingsEditor({ initialCitySearch, open, close, snapshot, send,
   }, [open, page, close])
   const deviceSend: Send = async command => await flush() ? send(command) : null
   return contentMounted ? <>
-    <Suspense fallback={null}><div className={`settings-content settings-page-${page}${editingSky ? ' settings-editing-sky' : ''}`} key={page}>
+    <div className={`settings-content settings-page-${page}${editingSky ? ' settings-editing-sky' : ''}`} key={page}>
     {editingSky && <SkySettingsEditor scene={skyScene} selectScene={setSkyScene} value={draft.appearance.sky} change={update => change(s => update(s.appearance.sky[skyScene]))} back={() => setSkyOpen(false)} seedsAvailable={stageStyle === 'live'} />}
     {page === 'displays' && <>
       <div className="device-brightness">{snapshot.Displays.map(display => <CurrentDisplay key={display.Id} display={display} send={deviceSend} />)}</div>
@@ -152,7 +151,7 @@ export function SettingsEditor({ initialCitySearch, open, close, snapshot, send,
       <div className="form-row"><label htmlFor="edge-modifier">{t('色温／应用音量按键')}</label><Select id="edge-modifier" value={draft.EdgeWheelModifier ?? 'alt'} onValueChange={value => change(s => { s.EdgeWheelModifier = value as EdgeWheelModifier })} options={[{ value: 'alt', label: 'Alt' }, { value: 'ctrl', label: 'Ctrl' }, { value: 'shift', label: 'Shift' }]} /></div>
       </div>
     </>}
-    </div></Suspense>
+    </div>
     <footer className="settings-bottom">
       <div className="settings-bottom-status">
         <Button variant="ghost" size="icon" aria-label={t('重新检测显示器')} title={t('重新检测显示器')} onClick={() => void deviceSend({ Action: 'rescan' })}><RefreshCw /></Button>
