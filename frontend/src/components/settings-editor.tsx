@@ -165,7 +165,7 @@ export function SettingsEditor({ initialCitySearch, open, close, snapshot, send,
         </div>
       </div>
       <nav ref={navigation} className="settings-tabs" role="tablist" aria-label={t('设置导航')}>
-        {tabs.map(tab => <Button key={tab} role="tab" data-page={tab} aria-selected={page === tab} tabIndex={page === tab ? 0 : -1} variant="ghost" onClick={() => { setPage(tab) }}>{t(pageLabels[tab])}</Button>)}
+        {tabs.map(tab => <Button key={tab} role="tab" data-page={tab} aria-selected={page === tab} tabIndex={page === tab ? 0 : -1} variant="ghost" onClick={() => { setPage(tab) }}>{page === tab && <motion.span className="nav-focus-indicator" layoutId="settings-tab-indicator" transition={{ type: 'spring', stiffness: 460, damping: 36, mass: 0.7 }} aria-hidden="true" />}<span className="nav-focus-label">{t(pageLabels[tab])}</span></Button>)}
       </nav>
       <div className="settings-history" role="group" aria-label={t('编辑历史')}>
         <Button variant="ghost" size="icon" aria-label={t('撤销')} title={t('撤销')} disabled={!canUndo} onClick={undo}><Undo2 /></Button>

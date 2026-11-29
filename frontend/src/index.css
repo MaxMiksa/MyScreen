@@ -159,9 +159,8 @@ html:has(.scene-shell-root), .scene-shell-root { background: #07152b; }
 .sky-settings { width: 100%; }
 .sky-settings-top { position: relative; display: flex; align-items: center; justify-content: center; margin-bottom: 18px; min-height: 38px; }
 .sky-settings-top > button { position: absolute; left: 0; }
-.sky-scene-selector { display: flex; padding: 3px; border: 1px solid #fff9eb45; border-radius: 999px; background: #fff9eb08; }
-.sky-scene-selector [data-slot=button] { padding: 0 15px; }
-.sky-scene-selector [aria-pressed=true] { background: #fff9eb20; box-shadow: inset 0 0 0 1px #fff9eb99; }
+.sky-scene-selector { border-color: #fff9eb45; background: #fff9eb08; }
+.sky-scene-selector button { padding: 0 15px; }
 .sky-settings-columns { display: grid; grid-template-columns: minmax(0,1fr) minmax(0,1fr); gap: 40px; }
 .sky-effect-card { min-width: 0; padding: 14px 18px; border: 1px solid #fff9eb28; border-radius: 22px; background: #fff9eb05; }
 .sky-effect-heading { display: flex; align-items: center; justify-content: space-between; margin-bottom: 14px; }
@@ -183,8 +182,10 @@ html:has(.scene-shell-root), .scene-shell-root { background: #07152b; }
 .settings-bottom { position: relative; flex-shrink: 0; height: 62px; margin: 0 14px; border-top: 1px solid rgba(255,255,255,.16); }
 .settings-tabs { position: absolute; left: 50%; transform: translateX(-50%); bottom: calc(var(--bottom-controls-center) - var(--nav-focus-size) / 2 - 1px); display: flex; align-items: center; gap: 8px; width: max-content; height: var(--nav-focus-size); }
 :lang(en) .settings-tabs [data-slot=button] { flex: 0 0 auto; }
-.settings-tabs [data-slot=button] { flex: 0 0 auto; min-width: 0; height: var(--nav-focus-size); min-height: var(--nav-focus-size); padding: 0 15px; font-size: var(--text-sm); line-height: 1.25; font-weight: var(--font-weight-normal); }
-.scene-capsule-button[data-active=true] .scene-capsule-focus, .settings-tabs [data-slot=button][aria-selected=true] { color: #fff9eb; background: linear-gradient(145deg,rgba(255,249,230,.20),rgba(255,249,230,.08)); box-shadow: inset 0 0 0 1.25px rgba(255,249,230,.68),0 0 10px #08141c18; }
+.settings-tabs [data-slot=button] { position: relative; flex: 0 0 auto; min-width: 0; height: var(--nav-focus-size); min-height: var(--nav-focus-size); padding: 0 15px; font-size: var(--text-sm); line-height: 1.25; font-weight: var(--font-weight-normal); }
+.scene-capsule-button[data-active=true] .scene-capsule-focus, .settings-tabs [data-slot=button][aria-selected=true] { color: #fff9eb; }
+.nav-focus-indicator { position: absolute; inset: 0; border-radius: inherit; corner-shape: round; pointer-events: none; z-index: 0; background: linear-gradient(145deg,rgba(255,249,230,.20),rgba(255,249,230,.08)); box-shadow: inset 0 0 0 1.25px rgba(255,249,230,.68),0 0 10px #08141c18; }
+.nav-focus-label, .scene-capsule-focus > :not(.nav-focus-indicator) { position: relative; z-index: 1; }
 .settings-history { position: absolute; right: 0; bottom: 14px; display: flex; padding: 2px; border: 1px solid rgba(255,255,255,.24); border-radius: 999px; background: rgba(255,255,255,.04); }
 .settings-history [data-slot=button] { width: 30px; min-height: 28px; height: 28px; padding: 0; }
 .settings-history [data-slot=button]:first-child { background: rgba(255,255,255,.08); }
@@ -313,7 +314,7 @@ html:has(.scene-shell-root), .scene-shell-root { background: #07152b; }
 .scene-edit-list .sortable-item:nth-child(n+3) { padding-top: 12px; }
 
 /* Both the bar and its buttons follow content; all insets scale with focus height. */
-.scene-capsule-focus { display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; gap: 6px; height: var(--nav-focus-size); padding: 0 15px; border-radius: 999px; corner-shape: round; font-size: var(--text-sm); line-height: 1.25; transition: background var(--duration), box-shadow var(--duration); }
+.scene-capsule-focus { position: relative; display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; gap: 6px; height: var(--nav-focus-size); padding: 0 15px; border-radius: 999px; corner-shape: round; font-size: var(--text-sm); line-height: 1.25; }
 .scene-capsule[data-bar-style=icon] .scene-capsule-focus { width: var(--nav-focus-size); padding: 0; }
 
 /* A single empty glass shell morphs; content keeps its original dimensions. */

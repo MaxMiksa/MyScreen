@@ -1,6 +1,7 @@
 import { ArrowLeft, Sparkles, CloudSun } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Select } from '@/components/ui/select'
+import { SegmentedControl } from '@/components/ui/segmented-control'
 import { Slider } from '@/components/ui/slider'
 import { Switch } from '@/components/ui/switch'
 import { useI18n } from '@/lib/i18n-context'
@@ -21,9 +22,13 @@ export function SkySettingsEditor({ scene, selectScene, value, change, back, see
   return <div className="sky-settings">
     <div className="sky-settings-top">
       <Button variant="ghost" size="icon" aria-label={t('返回通用')} title={t('返回通用')} onClick={back}><ArrowLeft /></Button>
-      <div className="sky-scene-selector" role="group" aria-label={t('预览场景')}>
-        {skyScenes.map(key => <Button key={key} variant="ghost" aria-pressed={key === scene} onClick={() => selectScene(key)}>{t(names[key])}</Button>)}
-      </div>
+      <SegmentedControl
+        className="sky-scene-selector"
+        value={scene}
+        onValueChange={selectScene}
+        label={t('预览场景')}
+        options={skyScenes.map(key => ({ value: key, label: t(names[key]) }))}
+      />
     </div>
     <div className="sky-settings-columns">
       <section className="sky-effect-card" aria-label={t('星星')}>

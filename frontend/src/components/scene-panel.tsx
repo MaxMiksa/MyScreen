@@ -206,7 +206,7 @@ export function ScenePanel({ snapshot, send, error, openSettings, demo, settings
         {sceneKeys.map(key => {
           const Icon = sceneIcons[key]
           return <Button key={key} variant="ghost" className="scene-capsule-button" data-active={scene === key} aria-label={t(sceneNames[key])} aria-pressed={scene === key} title={t(sceneNames[key])} onClick={() => change(key)}>
-            <span className="scene-capsule-focus">{barStyle !== 'text' && <Icon aria-hidden="true" />}{barStyle !== 'icon' && <span>{t(sceneNames[key])}</span>}</span>
+            <span className="scene-capsule-focus">{scene === key && <motion.span className="nav-focus-indicator" layoutId="scene-capsule-indicator" transition={{ type: 'spring', stiffness: 460, damping: 36, mass: 0.7 }} aria-hidden="true" />}{barStyle !== 'text' && <Icon aria-hidden="true" />}{barStyle !== 'icon' && <span>{t(sceneNames[key])}</span>}</span>
           </Button>
         })}
       </motion.section>
