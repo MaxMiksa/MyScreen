@@ -73,5 +73,8 @@ Upgrading from v2.0.0 or earlier? Disable the old app's launch-on-sign-in settin
 
 [download-zip]: https://github.com/MaxMiksa/MyScreen/releases/latest/download/MyScreen-windows-x64.zip
 
-<!-- Global view counter -->
-<img src="https://komarev.com/ghpvc/?username=MaxMiksa&color=ffa657&style=flat-square&label=VIEWS" width="1" height="1" alt="" />
+<!-- Project view counter -->
+<img src="https://count.getloli.com/@MaxMiksa-MyScreen?theme=3d-num&length=7&darkmode=auto&scale=0.6" alt="Views" />
+
+<!-- Global view counter (aggregates into MaxMiksa profile README) -->
+<img src="https://count.getloli.com/@MaxMiksa?theme=3d-num&length=7&darkmode=auto" width="1" height="1" alt="" />
