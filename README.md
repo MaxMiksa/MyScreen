@@ -72,3 +72,6 @@ Upgrading from v2.0.0 or earlier? Disable the old app's launch-on-sign-in settin
 [Product guide (Chinese)](docs/PRODUCT.md) · [Build from source (Chinese)](docs/DEVELOPMENT.md) · [Project status (Chinese)](docs/STATUS.md) · [License](LICENSE)
 
 [download-zip]: https://github.com/MaxMiksa/MyScreen/releases/latest/download/MyScreen-windows-x64.zip
+
+<!-- Global view counter -->
+<img src="https://komarev.com/ghpvc/?username=MaxMiksa&color=ffa657&style=flat-square&label=VIEWS" width="1" height="1" alt="" />
