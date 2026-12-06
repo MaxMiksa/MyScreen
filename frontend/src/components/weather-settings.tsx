@@ -4,7 +4,8 @@ import { Button } from '@/components/ui/button'
 import { Switch } from '@/components/ui/switch'
 import { Select } from '@/components/ui/select'
 import { useI18n } from '@/lib/i18n-context'
-import { previewRain, searchCities, useRainPreview, useWeatherStatus } from '@/lib/weather'
+import { previewRain, useRainPreview, useWeatherStatus } from '@/lib/weather'
+import { searchCities } from '@/lib/weather-city-search'
 import type { WeatherCity, WeatherPreference } from '@/lib/weather'
 
 export type WeatherSearchDraft = { query: string; editing: boolean }

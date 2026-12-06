@@ -1,5 +1,6 @@
 import { useLayoutEffect, useRef } from 'react'
 import type { StageKey } from './scene-panel'
+import { afterPaint } from '@/lib/animation-frame'
 
 const order: StageKey[] = ['morning', 'midday', 'dusk', 'night']
 
@@ -13,6 +14,7 @@ export function ClassicSceneStage({ scene }: { scene: StageKey }) {
     const find = layers().find(layer => layer.dataset.scene === scene)
     const image = find ?? new Image()
     let canceled = false
+    let cancelActivate: (() => void) | undefined
     const activate = () => {
       if (canceled) return
       for (const layer of layers()) {
@@ -20,9 +22,14 @@ export function ClassicSceneStage({ scene }: { scene: StageKey }) {
         if (layer.dataset.active === String(active)) continue
         layer.dataset.active = String(active)
         if (!active) {
-          const animations = layer.getAnimations()
-          void Promise.allSettled(animations.map(animation => animation.finished)).then(() => {
-            if (layer.dataset.active === 'false' && layer.getAnimations().length === 0) layer.remove()
+          // Let CSS start the fade before querying animations, not directly
+          // after changing opacity in the same layout effect.
+          afterPaint(() => {
+            if (layer.dataset.active !== 'false' || !layer.isConnected) return
+            const animations = layer.getAnimations()
+            void Promise.allSettled(animations.map(animation => animation.finished)).then(() => {
+              if (layer.dataset.active === 'false' && layer.getAnimations().length === 0) layer.remove()
+            })
           })
         }
       }
@@ -38,13 +45,14 @@ export function ClassicSceneStage({ scene }: { scene: StageKey }) {
       image.src = '/scenes/' + scene + '.webp'
       void image.decode().then(() => {
         if (canceled) return
-        // Establish the incoming opacity before starting the transition.
-        void getComputedStyle(image).opacity
-        activate()
+        // Let the incoming layer paint at its initial opacity.
+        if (image.dataset.active === 'true') activate()
+        else cancelActivate = afterPaint(activate)
       }, () => { if (!canceled) image.remove() })
     }
     return () => {
       canceled = true
+      cancelActivate?.()
       if (image.dataset.active === 'false') {
         image.remove()
         image.removeAttribute('src')

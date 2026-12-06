@@ -10,51 +10,60 @@ import (
 	"myscreen/internal/win32"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
 type NativeBackend struct {
-	mu              sync.Mutex
-	worker          *win32.Worker
-	writes          bool
-	original        map[string]int
-	closed          bool
-	closing         bool
-	closeOnce       sync.Once
-	closeError      error
-	settings        domain.Settings
-	store           *domain.Store
-	targets         map[string]domain.DisplayTarget
-	displayErrors   map[string]string
-	backlights      map[string]int
-	focus           map[string]domain.FocusState
-	schedule        domain.ScheduleState
-	paused          bool
-	source          string
-	warning         string
-	desktop         *desktop.Controller
-	audio           *audio.Controller
-	gestures        chan desktop.Gesture
-	stop            chan struct{}
-	done            chan struct{}
-	started         time.Time
-	lastTopology    string
-	lastTopologyAt  time.Time
-	lastTick        time.Time
-	lastColorCheck  time.Time
-	trace           func(string, map[string]any)
-	production      bool
-	togglePanel     func()
-	notify          func(string)
-	nextAudioNotice time.Time
-	lastDesktop     desktop.DesktopState
-	lastDesktopAt   time.Time
-	focusCaptureErr string
-	lastComputerUse time.Time
+	mu               sync.Mutex
+	worker           *win32.Worker
+	writes           bool
+	original         map[string]int
+	closed           bool
+	closing          bool
+	closeOnce        sync.Once
+	closeError       error
+	settings         domain.Settings
+	store            *domain.Store
+	targets          map[string]domain.DisplayTarget
+	displayErrors    map[string]string
+	backlights       map[string]int
+	focus            map[string]domain.FocusState
+	schedule         domain.ScheduleState
+	paused           bool
+	source           string
+	warning          string
+	desktop          *desktop.Controller
+	audio            *audio.Controller
+	gestures         chan desktop.Gesture
+	stop             chan struct{}
+	done             chan struct{}
+	wakeTimer        chan struct{}
+	started          time.Time
+	lastTopology     string
+	lastTick         time.Time
+	deadlines        maintenanceDeadlines
+	outsideConsole   bool
+	core             coreScanCache
+	stateVersion     uint64 // Written only under mu (or before startup).
+	published        atomic.Pointer[publishedSnapshot]
+	startupTiming    startupTiming
+	trace            func(string, map[string]any)
+	production       bool
+	togglePanel      func()
+	notify           func(string)
+	nextAudioNotice  time.Time
+	lastDesktop      desktop.DesktopState
+	lastDesktopAt    time.Time
+	nextDesktopProbe time.Time
+	focusMasksDirty  bool
+	focusCaptureErr  string
+	lastComputerUse  time.Time
 }
 
 func newHardwareBackend(writes bool) (*NativeBackend, error) {
-	if writes && win32.ExistingCore() {
+	var core coreScanCache
+	if writes && core.refresh(time.Now(), true, win32.ExistingCore) {
 		return nil, errors.New("现用 C# 核心仍在运行，拒绝硬件接管")
 	}
 	w, err := win32.NewWorker()
@@ -67,7 +76,7 @@ func newHardwareBackend(writes bool) (*NativeBackend, error) {
 			return nil, err
 		}
 	}
-	n := &NativeBackend{worker: w, writes: writes, original: map[string]int{}}
+	n := &NativeBackend{worker: w, writes: writes, original: map[string]int{}, core: core}
 	for _, d := range w.Displays {
 		n.original[d.Id] = d.Brightness
 	}

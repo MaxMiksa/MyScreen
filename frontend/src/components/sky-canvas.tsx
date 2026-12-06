@@ -40,6 +40,8 @@ export function SkyCanvas({ scene, reduced, settings }: { scene: StageKey; reduc
     let disposed = false
     let activeSettings = current.current.settings
     let placements = cloudPlacements(activeSettings.clouds, current.current.scene)
+    let configuredClouds: SkySettings['clouds'] | undefined
+    let configuredCloudScene: StageKey | undefined
     let timer = 0
     let lastTime = performance.now()
     let cloudTime = 0
@@ -89,7 +91,6 @@ export function SkyCanvas({ scene, reduced, settings }: { scene: StageKey; reduc
     const configure = () => {
       activeSettings = current.current.settings
       const { stars: s, clouds: c } = activeSettings
-      placements = cloudPlacements(c, current.current.scene)
       const count = starCount(activeSettings)
       if (stars && (stars.count !== count || stars.style !== s.style)) releaseStars()
       if (count && !stars) {
@@ -102,6 +103,12 @@ export function SkyCanvas({ scene, reduced, settings }: { scene: StageKey; reduc
       if (stars) {
         stars.material.uniforms.twinkleStrength.value = current.current.reduced ? 0 : s.twinkle / 100
         stars.material.uniforms.starBrightness.value = s.brightness / 100
+      }
+      const scene = current.current.scene
+      const cloudsChanged = configuredClouds !== c || configuredCloudScene !== scene
+      if (cloudsChanged) {
+        configuredClouds = c; configuredCloudScene = scene
+        placements = cloudPlacements(c, scene)
       }
       const cloudsEnabled = hasClouds(activeSettings)
       if (!cloudsEnabled || c.style === 'legacy') releaseParticles()
@@ -132,11 +139,11 @@ export function SkyCanvas({ scene, reduced, settings }: { scene: StageKey; reduc
         world.add(object)
       }
       if (particles) particles.object.visible = particles.ready
-      if (legacy) {
+      if (legacy && cloudsChanged) {
         legacy.resources.material.uniforms.density.value = c.density / 100
         legacy.resources.material.uniforms.tint.value.set(colors[current.current.scene])
       }
-      particles?.groups.forEach((cloud, index) => {
+      if (cloudsChanged) particles?.groups.forEach((cloud, index) => {
         cloud.color = new Color(colors[current.current.scene])
         cloud.opacity = c.density / 100 * (c.style === 'wisps' ? .38 : .70)
         cloud.speed = c.speed / 100 * .35
@@ -200,20 +207,21 @@ export function SkyCanvas({ scene, reduced, settings }: { scene: StageKey; reduc
       timer = 0
       configure()
       if (document.hidden) { canvas.dataset.paused = 'true'; return }
-      resize()
       render()
       canvas.dataset.paused = String(paused())
       if (!paused() && animated()) { lastTime = performance.now(); timer = window.setTimeout(tick, 50) }
     }
     refresh.current = update
-    window.addEventListener('resize', update)
+    const observer = new ResizeObserver(() => { resize(); update() })
+    observer.observe(canvas)
     document.addEventListener('visibilitychange', update)
+    resize()
     update()
     return () => {
       disposed = true
       refresh.current = null
       window.clearTimeout(timer)
-      window.removeEventListener('resize', update)
+      observer.disconnect()
       document.removeEventListener('visibilitychange', update)
       releaseStars()
       releaseParticles()

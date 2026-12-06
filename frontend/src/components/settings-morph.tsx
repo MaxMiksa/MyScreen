@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useRef } from 'react'
 import type { ReactNode } from 'react'
 import { motion, useMotionValue, useReducedMotion, useSpring, useTransform } from 'motion/react'
-import { SettingsMorphContext, useSettingsMorph } from './settings-morph-context'
+import { morphLength, morphRadius, SettingsMorphContext, useSettingsMorph } from './settings-morph-context'
 import type { MorphRect } from './settings-morph-context'
 
 import { useI18n } from '@/lib/i18n-context'
@@ -29,9 +29,10 @@ export function SettingsMorph({ open, children }: { open: boolean; children: Rea
   const settingsOpacity = useTransform(progress, [0, .68, 1], [0, 0, 1])
   const clipPath = useTransform(() => {
     const p = progress.get()
-    const { from, to } = bounds.get()
+    const current = bounds.get()
+    const { from, to } = current
     const q = 1 - p
-    const radius = from.height / 2 * q + 28 * p
+    const radius = morphRadius(current, p)
     return `inset(${(from.y - to.y) * q}px ${(to.x + to.width - from.x - from.width) * q}px ${(to.y + to.height - from.y - from.height) * q}px ${(from.x - to.x) * q}px round ${radius}px)`
   })
   useEffect(() => {
@@ -41,7 +42,7 @@ export function SettingsMorph({ open, children }: { open: boolean; children: Rea
   return <SettingsMorphContext.Provider value={{ progress, bounds, capsuleOpacity, settingsOpacity, clipPath }}>{children}</SettingsMorphContext.Provider>
 }
 
-export function SettingsMorphSurface({ anchorKey }: { anchorKey: string }) {
+export function SettingsMorphSurface() {
   const surface = useRef<HTMLDivElement>(null)
   const { progress, bounds } = useSettingsMorph()
   useLayoutEffect(() => {
@@ -49,24 +50,26 @@ export function SettingsMorphSurface({ anchorKey }: { anchorKey: string }) {
     const anchor = root?.querySelector<HTMLElement>('.scene-capsule')
     const panel = root?.querySelector<HTMLElement>('.settings-float')
     if (!root || !anchor || !panel) return
-    const measure = () => {
+    // ResizeObserver delivers after layout, including capsule font/bar changes.
+    const observer = new ResizeObserver(() => {
       const origin = root.getBoundingClientRect()
       const relative = (element: HTMLElement): MorphRect => {
         const rect = element.getBoundingClientRect()
         return { x: rect.left - origin.left, y: rect.top - origin.top, width: rect.width, height: rect.height }
       }
-      bounds.set({ from: relative(anchor), to: relative(panel) })
-    }
-    measure()
-    const observer = new ResizeObserver(measure)
-    for (const element of [root, anchor, panel]) observer.observe(element)
+      const from = relative(anchor), to = relative(panel)
+      const unchanged = (a: MorphRect, b: MorphRect) => a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height
+      const previous = bounds.get()
+      if (!unchanged(from, previous.from) || !unchanged(to, previous.to)) bounds.set({ from, to })
+    })
+    for (const element of [root, anchor, panel]) observer.observe(element, { box: 'border-box' })
     return () => observer.disconnect()
-  }, [anchorKey, bounds])
-  const left = useTransform(() => bounds.get().from.x * (1 - progress.get()) + bounds.get().to.x * progress.get())
-  const top = useTransform(() => bounds.get().from.y * (1 - progress.get()) + bounds.get().to.y * progress.get())
-  const width = useTransform(() => bounds.get().from.width * (1 - progress.get()) + bounds.get().to.width * progress.get())
-  const height = useTransform(() => bounds.get().from.height * (1 - progress.get()) + bounds.get().to.height * progress.get())
-  const borderRadius = useTransform(() => bounds.get().from.height / 2 * (1 - progress.get()) + 28 * progress.get())
+  }, [bounds])
+  const left = useTransform(() => morphLength(bounds.get().from.x, bounds.get().to.x, progress.get()))
+  const top = useTransform(() => morphLength(bounds.get().from.y, bounds.get().to.y, progress.get()))
+  const width = useTransform(() => morphLength(bounds.get().from.width, bounds.get().to.width, progress.get()))
+  const height = useTransform(() => morphLength(bounds.get().from.height, bounds.get().to.height, progress.get()))
+  const borderRadius = useTransform(() => morphRadius(bounds.get(), progress.get()))
   const borderColor = useTransform(progress, [0, 1], ['rgba(255,255,255,.62)', 'rgba(255,255,255,.42)'])
   const boxShadow = useTransform(progress, [0, 1], ['inset 0 1px rgba(255,255,255,.28), inset 0 -1px rgba(255,255,255,.28), 0 0 28px rgba(3,14,25,.16)', 'inset 0 1px rgba(255,255,255,.32), inset 0 -1px rgba(255,255,255,.06), 0 18px 56px rgba(5,13,21,.22)'])
   const capsuleMaterial = useTransform(progress, value => 1 - value)

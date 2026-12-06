@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unicode"
 	"unsafe"
 
 	"github.com/go-ole/go-ole"
@@ -83,6 +84,7 @@ type Display struct {
 	minimum, maximum uint32
 	wmiName          string
 	levels           []uint8
+	wmiVerified      bool
 }
 type Result struct {
 	Displays []*Display
@@ -108,6 +110,7 @@ type Worker struct {
 	TraceID     string
 	JournalPath string
 	ownership   windows.Handle
+	topology    atomic.Pointer[string]
 }
 
 func Console() bool {
@@ -212,7 +215,7 @@ func NewWorker() (*Worker, error) {
 			defer w.locator.Release()
 		}
 		w.err = err
-		err = w.scan()
+		err = w.scan(enumerateDisplayIdentities())
 		ready <- err
 		if err != nil {
 			w.release()
@@ -309,25 +312,46 @@ func (w *Worker) callNamed(name string, fields map[string]any, fn func() error) 
 // Re-scan in the owning worker after every outstanding command has drained.
 // Restore only owned, still-identified tables; errors are retained for the caller.
 func (w *Worker) Rescan() error {
+	return w.RescanWithNormalBacklights(nil)
+}
+
+// RescanWithNormalBacklights withdraws specified compensation before restoring
+// owned gamma. The controller only supplies targets with applied compensation.
+func (w *Worker) RescanWithNormalBacklights(normal map[string]int) error {
 	return w.callNamed("rescan", map[string]any{}, func() error {
 		if !Console() {
 			return errors.New("not physical console session")
 		}
-		// GDI numbers may have changed. Resolve current identities before restoring
-		// colors; otherwise the old mapping blocks the very scan needed to fix it.
-		bindings, err := currentDisplayBindings()
-		if err != nil {
+		identities := enumerateDisplayIdentities()
+		if err := identities.strictError(); err != nil {
 			return err
 		}
+		var handles map[string]uintptr
+		if len(normal) > 0 {
+			handles = make(map[string]uintptr, len(identities.displays))
+			for _, monitor := range identities.displays {
+				handles[monitor.device] = monitor.handle
+			}
+		}
+		var bindings displayBindings
 		var failures []error
 		for _, d := range w.Displays {
-			device := d.GDI
-			if d.color != nil {
-				var err error
-				device, err = displayBinding(bindings, d.Id)
-				if err != nil {
+			if d.color == nil {
+				continue
+			}
+			if bindings == nil {
+				// GDI numbers may have changed. Resolve owners by PnP ID.
+				bindings = identities.bindings()
+			}
+			device, err := displayBinding(bindings, d.Id)
+			if err != nil {
+				failures = append(failures, err)
+				continue
+			}
+			if target, ok := normal[d.Id]; ok {
+				if err := w.withdrawRescanBacklight(d, device, handles[device], target); err != nil {
 					failures = append(failures, err)
-					continue
+					continue // Never restore gamma with compensation still active.
 				}
 			}
 			if err := w.restoreGammaAt(d, device); err != nil {
@@ -339,13 +363,56 @@ func (w *Worker) Rescan() error {
 		if len(failures) != 0 {
 			return errors.Join(failures...)
 		}
+		if bindings != nil {
+			// Do not reuse pre-restore handles if restoring gamma took time.
+			identities = enumerateDisplayIdentities()
+		}
 		w.release()
 		w.Displays = nil
-		if err := w.scan(); err != nil {
-			failures = append(failures, err)
-		}
-		return errors.Join(failures...)
+		return w.scan(identities)
 	})
+}
+
+func (w *Worker) withdrawRescanBacklight(d *Display, device string, handle uintptr, target int) error {
+	if strings.EqualFold(d.GDI, device) {
+		return w.setBrightness(d, target)
+	}
+	// WMI is addressed by InstanceName. A DDC handle, on the other hand,
+	// must never be moved to another GDI binding; open a fresh one instead.
+	rebound := *d
+	rebound.GDI = device
+	rebound.physical = physical{}
+	if rebound.wmiName == "" {
+		if handle == 0 || rebound.Method != "DDC/CI" {
+			return errors.New("cannot rebind compensated physical monitor")
+		}
+		info, ok := readMonitorInfo(handle)
+		if !ok || !strings.EqualFold(windows.UTF16ToString(info.Device[:]), device) {
+			return errors.New("display mapping changed while withdrawing compensation")
+		}
+		if err := rebound.ensure(); err != nil {
+			return err
+		}
+		if !acquirePhysical(handle, &rebound.physical) {
+			return errors.New("cannot identify DDC handle while withdrawing compensation")
+		}
+		defer dxva.NewProc("DestroyPhysicalMonitor").Call(rebound.physical.Handle)
+		if err := w.read(&rebound); err != nil {
+			return err
+		}
+		if rebound.Brightness <= target {
+			return nil
+		}
+	}
+	return w.setBrightness(&rebound, target)
+}
+
+// TopologySignature is from the most recent successful scan, without I/O.
+func (w *Worker) TopologySignature() string {
+	if signature := w.topology.Load(); signature != nil {
+		return *signature
+	}
+	return ""
 }
 
 func (w *Worker) restoreGammaAt(d *Display, device string) error {
@@ -367,56 +434,74 @@ func displayBinding(bindings displayBindings, id string) (string, error) {
 	return devices[0], nil
 }
 
-// Read topology without touching brightness, gamma or physical DDC handles.
-func currentDisplayBindings() (displayBindings, error) {
+type displayIdentity struct {
+	handle     uintptr
+	device, id string
+	bounds     Rect
+	flags      uint32
+}
+
+type displayIdentities struct {
+	displays                      []displayIdentity
+	enumErr, infoErr, identityErr error
+}
+
+func (s displayIdentities) strictError() error {
+	return errors.Join(s.enumErr, s.infoErr, s.identityErr)
+}
+
+func (s displayIdentities) bindings() displayBindings {
 	bindings := displayBindings{}
-	var failures []error
-	err := enumerateMonitors(func(handle uintptr) uintptr {
-		var info monitorInfo
-		info.Size = uint32(unsafe.Sizeof(info))
-		ok, _, _ := user32.NewProc("GetMonitorInfoW").Call(handle, uintptr(unsafe.Pointer(&info)))
-		if ok == 0 {
-			failures = append(failures, errors.New("GetMonitorInfo failed during rescan"))
+	for _, d := range s.displays {
+		key := strings.ToUpper(d.id)
+		bindings[key] = append(bindings[key], d.device)
+	}
+	return bindings
+}
+
+func readMonitorInfo(handle uintptr) (monitorInfo, bool) {
+	var info monitorInfo
+	info.Size = uint32(unsafe.Sizeof(info))
+	ok, _, _ := user32.NewProc("GetMonitorInfoW").Call(handle, uintptr(unsafe.Pointer(&info)))
+	return info, ok != 0
+}
+
+// Read topology without touching brightness, gamma or physical DDC handles.
+func enumerateDisplayIdentities() displayIdentities {
+	var result displayIdentities
+	result.enumErr = enumerateMonitors(func(handle uintptr) uintptr {
+		info, ok := readMonitorInfo(handle)
+		if !ok {
+			result.infoErr = errors.New("GetMonitorInfo failed during rescan")
 			return 1
 		}
 		device := windows.UTF16ToString(info.Device[:])
 		id, err := Identity(device)
 		if err != nil {
-			failures = append(failures, err)
+			result.identityErr = err
 			return 1
 		}
-		key := strings.ToUpper(id)
-		bindings[key] = append(bindings[key], device)
+		result.displays = append(result.displays, displayIdentity{handle, device, id, info.Monitor, info.Flags})
 		return 1
 	})
-	return bindings, errors.Join(append(failures, err)...)
+	return result
 }
 
 // Only identity/topology reads: no DDC transaction, COM call or hardware write.
 func DisplaySignature() (string, error) {
-	var rows []string
-	var failure error
-	callback := func(handle uintptr) uintptr {
-		var info monitorInfo
-		info.Size = uint32(unsafe.Sizeof(info))
-		ok, _, _ := user32.NewProc("GetMonitorInfoW").Call(handle, uintptr(unsafe.Pointer(&info)))
-		if ok == 0 {
-			return 1
-		}
-		gdiName := windows.UTF16ToString(info.Device[:])
-		id, err := Identity(gdiName)
-		if err != nil {
-			failure = err
-			return 1
-		}
-		rows = append(rows, fmt.Sprintf("%s|%s|%v|%d", gdiName, id, info.Monitor, info.Flags))
-		return 1
+	return enumerateDisplayIdentities().signature()
+}
+
+func (s displayIdentities) signature() (string, error) {
+	if s.enumErr != nil {
+		return "", s.enumErr
 	}
-	if err := enumerateMonitors(callback); err != nil {
-		return "", err
+	rows := make([]string, 0, len(s.displays))
+	for _, d := range s.displays {
+		rows = append(rows, fmt.Sprintf("%s|%s|%v|%d", d.device, d.id, d.bounds, d.flags))
 	}
 	sort.Strings(rows)
-	return strings.Join(rows, ";"), failure
+	return strings.Join(rows, ";"), s.identityErr
 }
 func (w *Worker) release() {
 	for _, d := range w.Displays {
@@ -426,22 +511,29 @@ func (w *Worker) release() {
 		}
 	}
 }
-func (w *Worker) scan() error {
-	var scanErr error
-	cb := func(handle uintptr) uintptr {
-		var info monitorInfo
-		info.Size = uint32(unsafe.Sizeof(info))
-		ok, _, _ := user32.NewProc("GetMonitorInfoW").Call(handle, uintptr(unsafe.Pointer(&info)))
-		if ok == 0 {
-			return 1
-		}
-		device := windows.UTF16ToString(info.Device[:])
-		id, err := Identity(device)
-		if err != nil {
-			scanErr = err
-			return 1
-		}
-		d := &Display{Id: id, GDI: device, Name: device, Primary: info.Flags&1 != 0, Bounds: info.Monitor, DPI: 96, Brightness: -1, Method: "none"}
+
+func acquirePhysical(handle uintptr, monitor *physical) bool {
+	var count uint32
+	ok, _, _ := dxva.NewProc("GetNumberOfPhysicalMonitorsFromHMONITOR").Call(handle, uintptr(unsafe.Pointer(&count)))
+	if ok == 0 || count != 1 {
+		return false
+	}
+	ok, _, _ = dxva.NewProc("GetPhysicalMonitorsFromHMONITOR").Call(handle, 1, uintptr(unsafe.Pointer(monitor)))
+	return ok != 0
+}
+
+func (w *Worker) scan(identities displayIdentities) error {
+	if identities.enumErr != nil {
+		return identities.enumErr
+	}
+	if len(identities.displays) == 0 {
+		return fmt.Errorf("no identified displays: %v", identities.identityErr)
+	}
+	brightness := readWMIBrightnessSnapshot(w.eachBrightnessRecord)
+	colors, colorErr := readColorModes("", queryActivePaths, readSourceName, readTargetColor)
+	for _, monitor := range identities.displays {
+		handle, device := monitor.handle, monitor.device
+		d := &Display{Id: monitor.id, GDI: device, Name: device, Primary: monitor.flags&1 != 0, Bounds: monitor.bounds, DPI: 96, Brightness: -1, Method: "none"}
 		var desc displayDevice
 		desc.Size = uint32(unsafe.Sizeof(desc))
 		p, _ := windows.UTF16PtrFromString(device)
@@ -454,7 +546,7 @@ func (w *Worker) scan() error {
 			d.DPI = x
 		}
 		ambiguousWMI := false
-		if err = w.matchWMI(d); err != nil {
+		if err := brightness.match(d); err != nil {
 			d.Error = err.Error()
 			ambiguousWMI = d.wmiName != ""
 		}
@@ -462,28 +554,32 @@ func (w *Worker) scan() error {
 			d.wmiName = ""
 		} else if d.wmiName != "" {
 			d.Method = "WMI"
-		} else {
-			var count uint32
-			ok, _, _ := dxva.NewProc("GetNumberOfPhysicalMonitorsFromHMONITOR").Call(handle, uintptr(unsafe.Pointer(&count)))
-			if ok != 0 && count == 1 {
-				ok, _, _ := dxva.NewProc("GetPhysicalMonitorsFromHMONITOR").Call(handle, 1, uintptr(unsafe.Pointer(&d.physical)))
-				if ok != 0 {
-					d.Method = "DDC/CI"
-					if strings.TrimSpace(windows.UTF16ToString(d.physical.Description[:])) != "" {
-						d.Name = windows.UTF16ToString(d.physical.Description[:])
-					}
-				}
+		} else if acquirePhysical(handle, &d.physical) {
+			d.Method = "DDC/CI"
+			if description := windows.UTF16ToString(d.physical.Description[:]); strings.TrimSpace(description) != "" {
+				d.Name = description
 			}
 		}
 		if d.Method != "none" {
-			if err = w.read(d); err != nil {
+			// Keep the live console/PnP recheck before accepting a brightness
+			// reading or using the physical handle acquired above.
+			err := d.ensure()
+			if err == nil {
+				if d.Method == "WMI" {
+					err = brightness.read(d)
+				} else {
+					err = readDDCBrightness(d)
+				}
+			}
+			if err != nil {
 				d.Error = err.Error()
 			} else {
 				d.Error = ""
 			}
 		}
 		d.Gamma, _ = ReadGamma(device)
-		d.ColorMode, err = ReadColorMode(device)
+		mode, err := colors.mode(device, colorErr)
+		d.ColorMode = mode
 		if err != nil {
 			d.ColorError = err.Error()
 		} else if !strings.EqualFold(d.ColorMode.TargetIdentity, d.Id) {
@@ -497,15 +593,9 @@ func (w *Worker) scan() error {
 			}
 		}
 		w.Displays = append(w.Displays, d)
-		return 1
 	}
-	err := enumerateMonitors(cb)
-	if err != nil {
-		return err
-	}
-	if len(w.Displays) == 0 {
-		return fmt.Errorf("no identified displays: %v", scanErr)
-	}
+	signature, _ := identities.signature()
+	w.topology.Store(&signature)
 	return nil
 }
 func (w *Worker) eachWMI(query string, fn func(*ole.IDispatch) error) error {
@@ -552,59 +642,137 @@ func numberProperty(d *ole.IDispatch, name string) int {
 	}
 	return -1
 }
-func matchesWMI(id, name string) bool {
-	if strings.EqualFold(id, name) {
-		return true
-	}
-	if len(name) <= len(id)+1 || !strings.EqualFold(name[:len(id)+1], id+"_") {
-		return false
-	}
-	for _, c := range name[len(id)+1:] {
-		if c < '0' || c > '9' {
-			return false
+
+// Canonicalize by Unicode simple folding, the same equivalence as EqualFold.
+func foldDisplayKey(value string) string {
+	return strings.Map(func(r rune) rune {
+		key := r
+		for next := unicode.SimpleFold(r); next != r; next = unicode.SimpleFold(next) {
+			key = min(key, next)
 		}
-	}
-	return true
+		return key
+	}, value)
 }
-func (w *Worker) matchWMI(d *Display) error {
-	return w.eachWMI("SELECT * FROM WmiMonitorBrightness", func(item *ole.IDispatch) error {
-		name := textProperty(item, "InstanceName")
-		active, err := property(item, "Active")
-		if err != nil {
-			return err
+
+type wmiBrightnessRecord struct {
+	name       string
+	active     bool
+	activeErr  error
+	levels     []uint8
+	levelsErr  error
+	brightness int
+}
+
+type wmiBrightnessSnapshot struct {
+	active     map[string][]wmiBrightnessRecord
+	brightness map[string]int
+	matchErr   error
+	queryErr   error
+}
+
+func readWMIBrightnessSnapshot(each func(func(wmiBrightnessRecord)) error) wmiBrightnessSnapshot {
+	s := wmiBrightnessSnapshot{active: map[string][]wmiBrightnessRecord{}, brightness: map[string]int{}}
+	s.queryErr = each(func(record wmiBrightnessRecord) {
+		key := foldDisplayKey(record.name)
+		// The previous read used the last exact InstanceName, including inactive
+		// entries; only capability matching is restricted to active records.
+		s.brightness[key] = record.brightness
+		if s.matchErr != nil {
+			return
 		}
-		defer active.Clear()
-		if active.Value() != true || !matchesWMI(d.Id, name) {
-			return nil
+		if record.activeErr != nil {
+			s.matchErr = record.activeErr
+		} else if record.active {
+			s.active[key] = append(s.active[key], record)
+			// A provider may append one underscore and an ASCII numeric suffix.
+			if i := strings.LastIndexByte(key, '_'); i >= 0 && i+1 < len(key) && strings.Trim(key[i+1:], "0123456789") == "" {
+				s.active[key[:i]] = append(s.active[key[:i]], record)
+			}
+		}
+	})
+	return s
+}
+
+func (w *Worker) eachBrightnessRecord(visit func(wmiBrightnessRecord)) error {
+	return w.eachWMI("SELECT * FROM WmiMonitorBrightness", func(item *ole.IDispatch) error {
+		record := wmiBrightnessRecord{name: textProperty(item, "InstanceName"), brightness: numberProperty(item, "CurrentBrightness")}
+		active, err := property(item, "Active")
+		record.activeErr = err
+		if err == nil {
+			record.active = active.Value() == true
+			active.Clear()
+			if record.active {
+				record.levels, record.levelsErr = brightnessLevels(item)
+			}
+		}
+		visit(record)
+		return nil
+	})
+}
+
+func brightnessLevels(item *ole.IDispatch) ([]uint8, error) {
+	levels, err := property(item, "Level")
+	if err != nil {
+		return nil, err
+	}
+	defer levels.Clear()
+	array := levels.ToArray()
+	if array == nil {
+		return nil, errors.New("missing brightness levels")
+	}
+	var result []uint8
+	for _, value := range array.ToValueArray() {
+		switch n := value.(type) {
+		case uint8:
+			result = append(result, n)
+		case int32:
+			result = append(result, uint8(n))
+		}
+	}
+	if len(result) == 0 {
+		return nil, errors.New("empty brightness levels")
+	}
+	return result, nil
+}
+
+func (s wmiBrightnessSnapshot) match(d *Display) error {
+	for _, record := range s.active[foldDisplayKey(d.Id)] {
+		// Preserve the original byte-length guard for a suffixed match
+		// (simple-fold equivalents can have different UTF-8 lengths).
+		if !strings.EqualFold(d.Id, record.name) &&
+			(len(record.name) <= len(d.Id)+1 || !strings.EqualFold(record.name[:len(d.Id)+1], d.Id+"_")) {
+			continue
 		}
 		if d.wmiName != "" {
 			return errors.New("multiple WMI matches")
 		}
-		d.wmiName = name
-		levels, err := property(item, "Level")
-		if err != nil {
-			return err
+		d.wmiName, d.levels = record.name, record.levels
+		if record.levelsErr != nil {
+			return record.levelsErr
 		}
-		defer levels.Clear()
-		array := levels.ToArray()
-		if array == nil {
-			return errors.New("missing brightness levels")
-		}
-		for _, value := range array.ToValueArray() {
-			switch n := value.(type) {
-			case uint8:
-				d.levels = append(d.levels, n)
-			case int32:
-				d.levels = append(d.levels, uint8(n))
-			}
-		}
-		if len(d.levels) == 0 {
-			return errors.New("empty brightness levels")
-		}
-		return nil
-	})
+	}
+	if s.matchErr != nil {
+		return s.matchErr
+	}
+	return s.queryErr
 }
+
+func (s wmiBrightnessSnapshot) read(d *Display) error {
+	d.wmiVerified = false
+	if s.queryErr != nil {
+		return s.queryErr
+	}
+	value, ok := s.brightness[foldDisplayKey(d.wmiName)]
+	if !ok || value < 0 {
+		return errors.New("matched WMI brightness disappeared")
+	}
+	d.Brightness = value
+	d.wmiVerified = true
+	return nil
+}
+
 func (w *Worker) read(d *Display) error {
+	d.wmiVerified = false
 	if err := d.ensure(); err != nil {
 		return err
 	}
@@ -623,8 +791,13 @@ func (w *Worker) read(d *Display) error {
 		if !found || d.Brightness < 0 {
 			return errors.New("matched WMI brightness disappeared")
 		}
+		d.wmiVerified = true
 		return nil
 	}
+	return readDDCBrightness(d)
+}
+
+func readDDCBrightness(d *Display) error {
 	var current uint32
 	for attempt := 0; attempt < 3; attempt++ {
 		ok, _, _ := dxva.NewProc("GetMonitorBrightness").Call(d.physical.Handle, uintptr(unsafe.Pointer(&d.minimum)), uintptr(unsafe.Pointer(&current)), uintptr(unsafe.Pointer(&d.maximum)))
@@ -653,7 +826,6 @@ func (w *Worker) Refresh() error {
 }
 func (w *Worker) Set(id string, value int) error {
 	return w.callNamed("brightness", map[string]any{"deviceId": id, "target": value}, func() error {
-		expected := value
 		if value < 0 || value > 100 {
 			return errors.New("invalid brightness")
 		}
@@ -666,17 +838,21 @@ func (w *Worker) Set(id string, value int) error {
 		if d == nil {
 			return errors.New("display not identified")
 		}
-		if err := d.ensure(); err != nil {
-			return err
-		}
-		if d.wmiName != "" {
-			target := d.levels[0]
-			for _, level := range d.levels {
-				if abs(int(level)-value) < abs(int(target)-value) {
-					target = level
-				}
-			}
-			expected = int(target)
+		return w.setBrightness(d, value)
+	})
+}
+
+// Only call from the worker thread, with an identified physical binding.
+func (w *Worker) setBrightness(d *Display, value int) error {
+	if value < 0 || value > 100 {
+		return errors.New("invalid brightness")
+	}
+	if err := d.ensure(); err != nil {
+		d.wmiVerified = false
+		return err
+	}
+	if d.wmiName != "" {
+		return d.setWMIBrightness(value, func(target uint8) error {
 			found := false
 			err := w.eachWMI("SELECT * FROM WmiMonitorBrightnessMethods", func(item *ole.IDispatch) error {
 				if !strings.EqualFold(textProperty(item, "InstanceName"), d.wmiName) {
@@ -694,37 +870,68 @@ func (w *Worker) Set(id string, value int) error {
 			if !found {
 				return errors.New("matched WMI method missing")
 			}
-		} else if d.Method == "DDC/CI" {
-			value := d.minimum + uint32(float64(d.maximum-d.minimum)*float64(value)/100+0.5)
-			success := false
-			for attempt := 0; attempt < 3; attempt++ {
-				if err := d.ensure(); err != nil {
-					return err
-				}
-				ok, _, _ := dxva.NewProc("SetMonitorBrightness").Call(d.physical.Handle, uintptr(value))
-				if ok != 0 {
-					success = true
-					break
-				}
-				time.Sleep(50 * time.Millisecond)
-			}
-			if !success {
-				return errors.New("DDC brightness write failed")
-			}
-		} else {
-			return errors.New("brightness unsupported")
-		}
-		for attempt := 0; attempt < 10; attempt++ {
-			if err := w.read(d); err != nil {
+			return nil
+		}, func(expected int) error {
+			return w.verifyBrightness(d, expected)
+		})
+	} else if d.Method == "DDC/CI" {
+		value := d.minimum + uint32(float64(d.maximum-d.minimum)*float64(value)/100+0.5)
+		success := false
+		for attempt := 0; attempt < 3; attempt++ {
+			if err := d.ensure(); err != nil {
 				return err
 			}
-			if d.Brightness == expected {
-				return nil
+			ok, _, _ := dxva.NewProc("SetMonitorBrightness").Call(d.physical.Handle, uintptr(value))
+			if ok != 0 {
+				success = true
+				break
 			}
-			time.Sleep(25 * time.Millisecond)
+			time.Sleep(50 * time.Millisecond)
 		}
-		return fmt.Errorf("brightness readback mismatch: target %d, actual %d", expected, d.Brightness)
-	})
+		if !success {
+			return errors.New("DDC brightness write failed")
+		}
+	} else {
+		return errors.New("brightness unsupported")
+	}
+	return w.verifyBrightness(d, value)
+}
+
+func (w *Worker) verifyBrightness(d *Display, expected int) error {
+	for attempt := 0; attempt < 10; attempt++ {
+		if err := w.read(d); err != nil {
+			return err
+		}
+		if d.Brightness == expected {
+			return nil
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	return fmt.Errorf("brightness readback mismatch: target %d, actual %d", expected, d.Brightness)
+}
+
+func (d *Display) setWMIBrightness(value int, write func(uint8) error, verify func(int) error) error {
+	if len(d.levels) == 0 {
+		return errors.New("missing WMI brightness levels")
+	}
+	target := d.levels[0]
+	for _, level := range d.levels[1:] {
+		if abs(int(level)-value) < abs(int(target)-value) {
+			target = level
+		}
+	}
+	if d.wmiVerified && d.Brightness == int(target) {
+		return nil
+	}
+	d.wmiVerified = false
+	if err := write(target); err != nil {
+		return err
+	}
+	if err := verify(int(target)); err != nil {
+		d.wmiVerified = false
+		return err
+	}
+	return nil
 }
 
 // SWbem numeric arguments use VT_I4. This provider can return VT_EMPTY on
@@ -750,19 +957,12 @@ func abs(n int) int {
 	return n
 }
 func ReadGamma(device string) ([]uint16, error) {
-	p, _ := windows.UTF16PtrFromString(device)
-	driver, _ := windows.UTF16PtrFromString("DISPLAY")
-	dc, _, _ := gdi.NewProc("CreateDCW").Call(uintptr(unsafe.Pointer(driver)), uintptr(unsafe.Pointer(p)), 0, 0)
-	if dc == 0 {
-		return nil, errors.New("CreateDC failed")
+	dc, err := openGammaDC(device)
+	if err != nil {
+		return nil, err
 	}
-	defer gdi.NewProc("DeleteDC").Call(dc)
-	ramp := make([]uint16, 768)
-	ok, _, _ := gdi.NewProc("GetDeviceGammaRamp").Call(dc, uintptr(unsafe.Pointer(&ramp[0])))
-	if ok == 0 {
-		return nil, errors.New("Gamma read failed")
-	}
-	return ramp, nil
+	defer dc.close()
+	return dc.read()
 }
 func ExistingCore() bool {
 	snap, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
@@ -779,5 +979,6 @@ func ExistingCore() bool {
 		}
 		err = windows.Process32Next(snap, &p)
 	}
-	return false
+	// An incomplete process enumeration is not evidence of exclusive ownership.
+	return !errors.Is(err, windows.ERROR_NO_MORE_FILES)
 }

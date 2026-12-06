@@ -4,8 +4,7 @@ export type RainRuntime = {
   setAmount(value: number): void
   setPaused(value: boolean): void
   setSplashes(value: boolean): void
-  setEdges(provider: () => RainEdges): void
-  refreshEdges(): void
+  setEdges(edges: RainEdges): void
   dispose(): void
 }
 export function createWindRain(host: HTMLElement, report: (rain: number, fps?: number, splashes?: number) => void): RainRuntime

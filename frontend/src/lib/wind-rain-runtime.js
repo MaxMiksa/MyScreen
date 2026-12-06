@@ -65,7 +65,7 @@ export function createWindRain(slot, report) {
   let width = 1, height = 1, scale = 1, offsetX = 0, offsetY = 0
   let lastTime = performance.now(), statsTime = lastTime, frames = 0
   const systems = []
-  let getEdges = () => []
+  let edges = [], edgesDirty = true
   const roofs = {
     live: [{ left: 722, right: 945, top: 378, end: 378 }],
     classic: [{ left: 540, right: 1015, top: 356, end: 382 }, { left: 1124, right: 1368, top: 541, end: 535 }],
@@ -203,17 +203,16 @@ export function createWindRain(slot, report) {
     canvas.dataset.textures = String(renderer.info.memory.textures)
     report(count, fps, splashes.particleNum + arcs.particleNum)
   }
-  function resize() {
-    width = Math.max(1, slot.clientWidth); height = Math.max(1, slot.clientHeight)
+  function resizeViewport() {
     scale = Math.max(width / sourceWidth, height / sourceHeight)
     offsetX = (width - sourceWidth * scale) / 2; offsetY = (height - sourceHeight * scale) / 2
     renderer.setSize(width, height, false)
     camera.aspect = width / height; camera.updateProjectionMatrix()
     systems.forEach(({ system }) => system.restart()); splashes.restart(); arcs.restart()
-    batch.update(0); renderer.render(scene, camera)
   }
   function refreshTargets() {
-    const edges = getEdges()
+    if (!edgesDirty) return
+    edgesDirty = false
     const nextBackground = edges.background === 'classic' ? 'classic' : 'live'
     const backgroundChanged = background !== nextBackground
     if (backgroundChanged) {
@@ -221,13 +220,11 @@ export function createWindRain(slot, report) {
       machineHits.fill(0)
       sourceWidth = background === 'classic' ? 1920 : 1672
       sourceHeight = background === 'classic' ? 1080 : 941
-      splashes.restart(); arcs.restart()
-      resize()
+      resizeViewport()
     }
     roofCount = roofs[background].length
     roofs[background].forEach((edge, index) => Object.assign(targets[index], edge))
     const nextRoofEnabled = !edges.settingsOpen
-    const changed = roofEnabled !== nextRoofEnabled || backgroundChanged
     if (roofEnabled && !nextRoofEnabled) {
       for (const system of [splashes, arcs]) {
         for (let index = 0; index < system.particleNum; index++) {
@@ -244,7 +241,14 @@ export function createWindRain(slot, report) {
       target.top = (edge.top - offsetY) / scale
       target.end = target.top
     }
-    return changed
+  }
+  function resize() {
+    const nextWidth = Math.max(1, slot.clientWidth), nextHeight = Math.max(1, slot.clientHeight)
+    if (width === nextWidth && height === nextHeight && !edgesDirty) return
+    width = nextWidth; height = nextHeight
+    resizeViewport()
+    edgesDirty = true; refreshTargets()
+    batch.update(0); renderer.render(scene, camera)
   }
   function tick() {
     timer = 0
@@ -259,13 +263,7 @@ export function createWindRain(slot, report) {
   const observer = new ResizeObserver(resize)
   observer.observe(slot); resize()
   return {
-    refreshEdges() {
-      if (disposed) return
-      const changed = refreshTargets()
-      if (changed && paused) { splashes.restart(); arcs.restart() }
-      batch.update(0); renderer.render(scene, camera); publish()
-    },
-    setEdges(provider) { getEdges = provider },
+    setEdges(value) { edges = value; edgesDirty = true },
     setSplashes(value) {
       splashEnabled = value
       if (!value) { splashes.restart(); arcs.restart(); batch.update(0); renderer.render(scene, camera) }

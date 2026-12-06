@@ -45,11 +45,11 @@ func NewBackend(mode string, writes bool, root string) (*Backend, error) {
 	}
 	return b, nil
 }
-func (b *Backend) Request(r Request) (map[string]any, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
+func (b *Backend) Request(r Request) (any, error) {
 	// Pure, bounded astronomical preview: no hardware, writes or arbitrary URL.
 	if r.Action == "solar-times" {
+		b.mu.Lock()
+		defer b.mu.Unlock()
 		if r.SolarLocation == nil {
 			return nil, errors.New("缺少城市")
 		}
@@ -64,9 +64,10 @@ func (b *Backend) Request(r Request) (map[string]any, error) {
 		return nil, fmt.Errorf("不支持的界面操作：%s", r.Action)
 	}
 	if b.mode == "native" {
-		// Native snapshots are already detached under the native lock.
 		return b.native.Request(r)
 	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	settings := b.state["Settings"].(map[string]any)
 	switch r.Action {
 	case "snapshot", "rescan":

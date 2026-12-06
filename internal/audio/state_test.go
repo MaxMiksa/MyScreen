@@ -111,6 +111,29 @@ func TestMixerPreflightsBeforeWriting(t *testing.T) {
 	}
 }
 
+func TestRelativeMixerStepsOnceFromLoudestSessionAndKeepsMute(t *testing.T) {
+	for _, tc := range []struct{ delta, want float64 }{{-4, 79}, {20, 100}, {-100, 0}} {
+		a := &fakeSession{percent: 22, muted: true}
+		b := &fakeSession{percent: 83}
+		state, err := mixVolume([]mixerSession{a, b}, nil, &tc.delta, allow)
+		if err != nil || state.Percent != tc.want || state.Muted || a.percent != tc.want || b.percent != tc.want ||
+			!a.muted || b.muted || a.writes != 1 || b.writes != 1 {
+			t.Fatalf("delta %v: state=%+v error=%v; sessions=%+v %+v", tc.delta, state, err, a, b)
+		}
+	}
+	delta := 2.0
+	if _, err := mixVolume(nil, nil, &delta, allow); !errors.Is(err, ErrNoSessions) {
+		t.Fatalf("no-session step = %v", err)
+	}
+	a := &fakeSession{percent: 22}
+	a.afterWrite = func() { a.validErr = ErrStaleTarget }
+	b := &fakeSession{percent: 83}
+	if _, err := mixVolume([]mixerSession{a, b}, nil, &delta, allow); !errors.Is(err, ErrStaleTarget) ||
+		!errors.Is(err, ErrPartialWrite) || b.writes != 0 {
+		t.Fatalf("stale session readback not rejected: error=%v, later writes=%d", err, b.writes)
+	}
+}
+
 func TestMixerStopsStaleForegroundWrites(t *testing.T) {
 	stale := false
 	a := &fakeSession{percent: 20, afterWrite: func() { stale = true }}

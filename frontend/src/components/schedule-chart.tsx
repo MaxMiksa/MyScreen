@@ -8,6 +8,7 @@ import { useI18n } from '@/lib/i18n-context'
 import type { Settings, Snapshot, SolarLocation } from '@/lib/control'
 import { moveScheduleNode, timeLabel, validSchedule, isSolarPoint, resolveSchedule, solarMinute, evaluateScheduleSample } from '@/lib/schedule-edit'
 import { useSolarTimes } from '@/lib/solar-times'
+import { latestAnimationFrame } from '@/lib/animation-frame'
 import type { ScheduleNode } from '@/lib/schedule-edit'
 
 const currentMinute = () => { const now = new Date(); return now.getHours() * 60 + now.getMinutes() }
@@ -23,10 +24,25 @@ export function ScheduleChart({ settings, snapshot, onChange, active, location, 
   const drag = useRef<Drag | null>(null)
   const suppressClick = useRef(false)
   const [preview, setPreview] = useState<{ key: string; minute: number } | null>(null)
+  const [dragFrame] = useState(() => latestAnimationFrame<NonNullable<typeof preview>>(next =>
+    setPreview(old => old?.key === next.key && old.minute === next.minute ? old : next)))
   const [hover, setHover] = useState<number | null>(null)
   const [, setNowTick] = useState(0)
   const [editor, setEditor] = useState<Editor | null>(null)
   const [error, setError] = useState(false)
+  const plotRect = useRef<DOMRect | null>(null)
+  useEffect(() => {
+    const element = plot.current!
+    const measure = () => { plotRect.current = element.getBoundingClientRect() }
+    const observer = new ResizeObserver(measure)
+    observer.observe(element)
+    window.addEventListener('scroll', measure, { capture: true, passive: true })
+    return () => {
+      observer.disconnect()
+      window.removeEventListener('scroll', measure, true)
+      dragFrame.cancel()
+    }
+  }, [dragFrame])
   useEffect(() => {
     if (!active) return
     const timer = window.setInterval(() => setNowTick(tick => tick + 1), 15_000)
@@ -41,14 +57,16 @@ export function ScheduleChart({ settings, snapshot, onChange, active, location, 
   const display = snapshot.Displays.find(d => d.CanAdjustColor) ?? snapshot.Displays[0]
   const displayId = display?.Id
   const canAdjustColor = display?.CanAdjustColor
-  const valid = !!displayId && points.length > 0 && points.every(p => settings.Scenes.some(s => s.Id === p.SceneId))
+  const scenes = useMemo(() => new Map(settings.Scenes.map(scene => [scene.Id, scene])), [settings.Scenes])
+  const valid = useMemo(() => !!displayId && points.length > 0 && points.every(p => scenes.has(p.SceneId)), [displayId, points, scenes])
+  const scheduleValid = useMemo(() => validSchedule(settings.Schedule, transitionMode), [settings.Schedule, transitionMode])
   const curves = useMemo(() => {
     const brightness: string[] = [], color: string[] = []
     if (valid && displayId) for (let minute = 0; minute <= 1440; minute += 2) {
       const time = minute % 1440
       const { fromSceneId, toSceneId, blend } = evaluateScheduleSample(points, time, transitionMode)
-      const target = settings.Scenes.find(s => s.Id === toSceneId)?.Targets[displayId]
-      const from = settings.Scenes.find(s => s.Id === fromSceneId)?.Targets[displayId] ?? target
+      const target = scenes.get(toSceneId)?.Targets[displayId]
+      const from = scenes.get(fromSceneId)?.Targets[displayId] ?? target
       if (!target || !from) continue
       brightness.push(`${minute},${170 - (from.Brightness + (target.Brightness - from.Brightness) * blend) * 1.3}`)
       if (canAdjustColor) {
@@ -57,9 +75,9 @@ export function ScheduleChart({ settings, snapshot, onChange, active, location, 
       }
     }
     return { brightness: brightness.join(' '), color: color.join(' ') }
-  }, [valid, points, settings.Scenes, displayId, canAdjustColor, transitionMode])
+  }, [valid, points, scenes, displayId, canAdjustColor, transitionMode])
   function minuteAt(clientX: number) {
-    const rect = plot.current!.getBoundingClientRect()
+    const rect = plotRect.current ??= plot.current!.getBoundingClientRect()
     return Math.max(0, Math.min(1439, Math.round((clientX - rect.left) / rect.width * 1440)))
   }
   function open(minute: number, key?: string) {
@@ -71,6 +89,11 @@ export function ScheduleChart({ settings, snapshot, onChange, active, location, 
     const active = drag.current
     if (!active || active.pointer !== event.pointerId) return
     drag.current = null
+    dragFrame.cancel()
+    if (!cancelled && (active.moved || Math.abs(event.clientX - active.x) > 3)) {
+      active.moved = true
+      active.minute = minuteAt(event.clientX)
+    }
     setPreview(null)
     setHover(active.minute)
     if (event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId)
@@ -108,7 +131,8 @@ export function ScheduleChart({ settings, snapshot, onChange, active, location, 
         {resolved.merged.map(point => <Button key={point.key} variant="ghost" onClick={() => open(point.MinuteOfDay, point.key)}>{t(point.TimeKind === 'sunrise' ? '日出' : '日落')} · {t('同一分钟')}</Button>)}
         {resolved.unresolved.map(point => <Button key={point.key} variant="ghost" onClick={() => open(point.MinuteOfDay, point.key)}>{t(point.TimeKind === 'sunrise' ? '日出' : '日落')} · {t('当日不可用')}</Button>)}
       </div>
-      <div className="schedule-plot" ref={plot} onPointerMove={event => { if (!drag.current && !editor) setHover(minuteAt(event.clientX)) }} onPointerLeave={() => { if (!drag.current) setHover(null) }}
+      <div className="schedule-plot" ref={plot} onPointerEnter={() => { plotRect.current = plot.current!.getBoundingClientRect() }}
+        onPointerMove={event => { if (!drag.current && !editor) setHover(minuteAt(event.clientX)) }} onPointerLeave={() => { if (!drag.current) setHover(null) }}
         onClick={event => { if (event.target === event.currentTarget && settings.Scenes.length) open(minuteAt(event.clientX)) }}>
         <svg viewBox="0 0 1440 200" preserveAspectRatio="none" aria-hidden="true">
           {[40, 105, 170].map(y => <line key={y} x1="0" x2="1440" y1={y} y2={y} stroke="var(--color-border)" />)}
@@ -123,20 +147,26 @@ export function ScheduleChart({ settings, snapshot, onChange, active, location, 
           <button ref={addButton} className="schedule-add" disabled={!settings.Scenes.length} aria-label={t('添加时间点')} onClick={() => open(activeMinute)}><Plus /></button>
         </div>
         {points.map(point => {
-          const scene = settings.Scenes.find(s => s.Id === point.SceneId)
+          const scene = scenes.get(point.SceneId)
           return <button key={point.key} className="schedule-node" data-dragging={preview?.key === point.key} style={{ left: `${point.MinuteOfDay / 1440 * 100}%`, top: '100%' }}
             aria-label={`${timeLabel(point.MinuteOfDay)} ${scene ? sceneName(scene) : ''}${isSolarPoint(point) ? ' · ' + t(point.TimeKind === 'sunrise' ? '日出' : '日落') : ''}`} title={timeLabel(point.MinuteOfDay)}
             onClick={event => { if (event.detail === 0 || !suppressClick.current) open(point.MinuteOfDay, point.key) }}
             onKeyDown={event => {
               if (!['ArrowLeft', 'ArrowRight', 'Escape'].includes(event.key) || (event.key === 'Escape' && !drag.current)) return
               event.stopPropagation(); event.preventDefault()
-              if (event.key === 'Escape') { drag.current = null; suppressClick.current = true; setPreview(null); return }
+              if (event.key === 'Escape') {
+                const pointer = drag.current!.pointer
+                drag.current = null; dragFrame.cancel(); suppressClick.current = true; setPreview(null)
+                if (event.currentTarget.hasPointerCapture(pointer)) event.currentTarget.releasePointerCapture(pointer)
+                return
+              }
               const next = moveScheduleNode(settings.Schedule, point.key, Math.max(0, Math.min(1439, point.MinuteOfDay + (event.key === 'ArrowLeft' ? -1 : 1) * (event.shiftKey ? 10 : 1))))
               if (validSchedule(next, transitionMode)) { onChange(next); setError(false) } else setError(true)
             }}
             onPointerDown={event => {
               if (event.button !== 0) return
               event.stopPropagation(); setEditor(null); suppressClick.current = false
+              plotRect.current = plot.current!.getBoundingClientRect()
               drag.current = { key: point.key, x: event.clientX, moved: false, minute: point.MinuteOfDay, pointer: event.pointerId }
               event.currentTarget.setPointerCapture(event.pointerId)
             }} onPointerMove={event => {
@@ -144,7 +174,7 @@ export function ScheduleChart({ settings, snapshot, onChange, active, location, 
               if (!active || active.pointer !== event.pointerId) return
               event.stopPropagation()
               if (Math.abs(event.clientX - active.x) > 3) active.moved = true
-              if (active.moved) { active.minute = minuteAt(event.clientX); setPreview(value => value?.key === active.key && value.minute === active.minute ? value : { key: active.key, minute: active.minute }) }
+              if (active.moved) { active.minute = minuteAt(event.clientX); dragFrame.push({ key: active.key, minute: active.minute }) }
             }} onPointerUp={event => finish(event)} onPointerCancel={event => finish(event, true)} onLostPointerCapture={event => finish(event, true)}>
             <span className="schedule-node-dot" /><span className="schedule-node-label" data-edge={point.MinuteOfDay < 90 ? 'start' : point.MinuteOfDay > 1350 ? 'end' : undefined}>{scene ? sceneName(scene) : timeLabel(point.MinuteOfDay)}{isSolarPoint(point) && <> · {t(point.TimeKind === 'sunrise' ? '日出' : '日落')}</>}</span>
           </button>
@@ -152,7 +182,7 @@ export function ScheduleChart({ settings, snapshot, onChange, active, location, 
       </div>
       <div className="schedule-time-axis" aria-hidden="true">{[0, 6, 12, 18, 24].map(h => <span key={h} style={{ left: `${h / 24 * 100}%`, transform: `translateX(${h === 0 ? 0 : h === 24 ? -100 : -50}%)` }}>{String(h).padStart(2, '0')}:00</span>)}</div>
       {resolved.adjusted && !editor && <p className="schedule-feedback" role="status">{t('当天渐变已按节点间隔缩短；同分钟优先固定时间。')}</p>}
-      {(error || !validSchedule(settings.Schedule, transitionMode)) && !editor && <p className="schedule-feedback" role="status">{t('时间点重复或渐变重叠，请调整时间或缩短渐变时长。')}</p>}
+      {(error || !scheduleValid) && !editor && <p className="schedule-feedback" role="status">{t('时间点重复或渐变重叠，请调整时间或缩短渐变时长。')}</p>}
     </div>
     {editor && <Popover.Portal><Popover.Content data-dismiss-region="settings" className="schedule-popover glass-select-content" side="right" align="center" sideOffset={18} collisionPadding={20}
       aria-label={t(editor.key ? '编辑时间点' : '添加时间点')} onEscapeKeyDown={event => { event.stopPropagation() }} onCloseAutoFocus={event => { event.preventDefault(); addButton.current?.focus({ preventScroll: true }) }}

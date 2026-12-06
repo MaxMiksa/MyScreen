@@ -1,7 +1,7 @@
 import type { ReactNode } from 'react'
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
-import { Sunrise, Sun, Sunset, Moon, Link2, Unlink2, Pause, Play, RotateCcw, AlertCircle, ChevronUp } from 'lucide-react'
+import { Sunrise, Sun, Sunset, Moon, AlertCircle, ChevronUp } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { useI18n } from '@/lib/i18n-context'
 import { useSceneBarStyle, useStageStyle } from '@/lib/stage-preference'
@@ -12,27 +12,51 @@ import { RainAtmosphere, WeatherRainOverlay } from '@/components/weather-rain'
 import { SettingsMorphSurface } from '@/components/settings-morph'
 import { useSettingsMorph } from '@/components/settings-morph-context'
 import { SKY_PREVIEW_EVENT, skyScenes, useSkyPreferences } from '@/lib/sky-preference'
+import { afterPaint } from '@/lib/animation-frame'
+import { liveSceneSource, sceneKeyByName } from '@/lib/scene-key'
+import type { StageKey } from '@/lib/scene-key'
+import type { SeedMotion } from '@/lib/seed-motion'
+import type { WeatherWind } from '@/lib/weather-wind'
 import type { Display, Snapshot } from '@/lib/control'
 import type { Send } from '@/App'
 
 const LiveSceneStage = lazy(() => import('@/components/live-scene-stage').then(module => ({ default: module.LiveSceneStage })))
 const WeatherPanel = lazy(() => import('./weather-panel').then(module => ({ default: module.WeatherPanel })))
 
-type SceneKey = 'morning' | 'midday' | 'dusk' | 'night'
-export type StageKey = SceneKey
+type SceneKey = StageKey
+export type { StageKey } from '@/lib/scene-key'
 const sceneKeys = ['morning', 'midday', 'dusk', 'night'] as const
 const sceneIcons = { morning: Sunrise, midday: Sun, dusk: Sunset, night: Moon }
 const sceneNames = { morning: '早晨', midday: '中午', dusk: '傍晚', night: '夜间' } as const
 
-function sceneKeyByName(scene: { Name: string; DefaultName?: string }): SceneKey | null {
-  const name = (scene.DefaultName ?? scene.Name).toLowerCase()
-  if (/早晨|morning/.test(name)) return 'morning'
-  if (/中午|正午|midday/.test(name)) return 'midday'
-  if (/傍晚|黄昏|dusk|evening|sunset/.test(name)) return 'dusk'
-  if (/夜间|夜晚|night/.test(name)) return 'night'
-  if (/日常|day|白天/.test(name)) return 'midday'
-  return null
+function LiveBackdrop({ enabled, scene, reduced, seedMotion, seedWind, seedRain }: {
+  enabled: boolean; scene: StageKey; reduced: boolean; seedMotion: SeedMotion; seedWind: WeatherWind | null; seedRain: number
+}) {
+  const [painted, setPainted] = useState(false)
+  return <>
+    {!painted && <img className="scene-image" data-active="true" src={liveSceneSource(scene)} fetchPriority="high" alt="" />}
+    {enabled && <Suspense fallback={null}><LiveSceneStage scene={scene} reduced={reduced} seedMotion={seedMotion} seedWind={seedWind} seedRain={seedRain} onFirstFrame={setPainted} /></Suspense>}
+  </>
 }
+
+function useBackdropPaint() {
+  const [visible, setVisible] = useState(() => !document.hidden)
+  const [stageReady, setStageReady] = useState(false)
+  const [effectsReady, setEffectsReady] = useState(false)
+  useEffect(() => {
+    const sync = () => {
+      setVisible(!document.hidden)
+      if (document.hidden) { setStageReady(false); setEffectsReady(false) }
+    }
+    document.addEventListener('visibilitychange', sync)
+    return () => document.removeEventListener('visibilitychange', sync)
+  }, [])
+  // App acknowledges the committed first screen independently of these frames.
+  useEffect(() => { if (visible) return afterPaint(() => setStageReady(true)) }, [visible])
+  useEffect(() => { if (visible && stageReady) return afterPaint(() => setEffectsReady(true)) }, [visible, stageReady])
+  return { visible, stageReady: visible && stageReady, effectsReady: visible && effectsReady }
+}
+
 function brightnessOf(scene: { Targets: Record<string, { Brightness: number; Kelvin: number | null }> }, displays: Display[]): number {
   const values = displays.map(d => scene.Targets[d.Id]?.Brightness).filter((v): v is number => typeof v === 'number')
   return values.length ? values.reduce((a, b) => a + b, 0) / values.length : 50
@@ -69,35 +93,11 @@ function inferSceneFromSource(snapshot: Snapshot, ids: Record<SceneKey, string |
   return /时间计划|Schedule/i.test(source) ? hour < 11 ? 'morning' : hour < 17 ? 'midday' : hour < 21 ? 'dusk' : 'night' : null
 }
 
-export function GlassStatus({ snapshot, error, send, sceneIds }: { snapshot: Snapshot; error: string; send: Send; sceneIds: Record<SceneKey, string | null> }) {
-  const { t, message, sceneName, displayName } = useI18n()
-  const [linkPending, setLinkPending] = useState(false)
-  const supported = snapshot.Displays.filter(d => d.CanAdjustColor)
-  const linkLabel = snapshot.Settings.BrightnessLinkCalibration ? t('校准联动') : t('保持比例')
-  const status = [snapshot.Warning && message(snapshot.Warning), error && message(error), snapshot.Error && message(snapshot.Error),
-    ...snapshot.Displays.filter(d => d.Error).map(d => `${displayName(d.Name)} · ${message(d.Error ?? '')}`),
-    snapshot.Displays.length === 0 && t('正在检测显示器…')].filter(Boolean).join(' · ')
-  const extraScenes = snapshot.Settings.Scenes.filter(scene => !Object.values(sceneIds).includes(scene.Id) && !sceneKeyByName(scene))
-  return <div className="glass-status" role="status">
-    <div className="glass-status-source"><span>{t('当前来源')}</span><strong>{message(snapshot.Source)}</strong></div>
-    {status && <p className="glass-alert"><AlertCircle />{status}</p>}
-    <div className="glass-status-actions">
-      <Button variant="ghost" size="icon" aria-label={linkLabel} aria-pressed={snapshot.Settings.Linked} aria-busy={linkPending} title={snapshot.Settings.Linked ? t('解除亮度联动') : linkLabel}
-        disabled={linkPending || !snapshot.Settings.Linked && snapshot.Displays.filter(d => d.CanAdjust).length < 2}
-        onClick={() => { setLinkPending(true); void send({ Action: 'link', Value: snapshot.Settings.Linked ? 0 : 1 }).finally(() => setLinkPending(false)) }}>
-        {snapshot.Settings.Linked ? <Link2 /> : <Unlink2 />}<span>{t('亮度联动')}</span>
-      </Button>
-      <Button variant="ghost" size="icon" aria-label={snapshot.FocusPaused ? t('恢复专注') : t('暂停专注')} title={snapshot.FocusPaused ? t('恢复专注') : t('暂停专注')} onClick={() => void send({ Action: 'pause' })}>{snapshot.FocusPaused ? <Play /> : <Pause />}<span>{snapshot.FocusPaused ? t('恢复专注') : t('暂停专注')}</span></Button>
-      <Button variant="ghost" size="icon" aria-label={t('恢复原色')} title={t('恢复原色')} disabled={!supported.length || supported.every(d => d.Kelvin === null)} onClick={() => void send({ Action: 'restore-color' })}><RotateCcw /><span>{t('恢复原色')}</span></Button>
-    </div>
-    {extraScenes.length > 0 && <div className="glass-extra-scenes">{extraScenes.map(scene => <Button key={scene.Id} variant="ghost" onClick={() => void send({ Action: 'scene', Id: scene.Id })}>{sceneName(scene)}</Button>)}</div>}
-  </div>
-}
-
 export function ScenePanel({ snapshot, send, error, openSettings, demo, settingsOpen, weatherOpen, setWeatherOpen, chooseWeatherLocation, children }: { snapshot: Snapshot; send: Send; error: string; openSettings: () => void; demo: boolean; settingsOpen: boolean; weatherOpen: boolean; setWeatherOpen: (open: boolean) => void; chooseWeatherLocation: () => void; children: ReactNode }) {
   const { capsuleOpacity } = useSettingsMorph()
   const { t } = useI18n()
   const reduced = useReducedMotion()
+  const { visible, stageReady, effectsReady } = useBackdropPaint()
   const [style] = useStageStyle()
   const [barStyle] = useSceneBarStyle()
   const sky = useSkyPreferences()
@@ -196,8 +196,8 @@ export function ScenePanel({ snapshot, send, error, openSettings, demo, settings
   const { rain, weather, city } = useWeatherRain(true, weatherOpen && !settingsOpen, style === 'live' && seedMotion === 'wind' && !reduced)
   return <div className="scene-shell" data-scene={visibleStage} data-stage="live" data-background={style} data-settings-open={settingsOpen} data-weather-open={weatherOpen && !settingsOpen} data-raining={rain > 0}>
     <div className="scene-backdrop" aria-hidden="true">
-      {style === 'live' ? <Suspense fallback={null}><LiveSceneStage key="live" scene={visibleStage} reduced={!!reduced} seedMotion={seedMotion} seedWind={weather.wind ?? null} seedRain={seedMotion === 'wind' ? Math.max(rain, weather.rain) : 0} /></Suspense> : <ClassicSceneStage scene={visibleStage} />}
-      <SkyEffects scene={visibleStage} reduced={!!reduced} settings={sky[visibleStage]} /><RainAtmosphere rain={rain} scene={visibleStage} />
+      {style === 'live' ? <LiveBackdrop key={String(visible)} enabled={stageReady} scene={visibleStage} reduced={!!reduced} seedMotion={seedMotion} seedWind={weather.wind ?? null} seedRain={seedMotion === 'wind' ? Math.max(rain, weather.rain) : 0} /> : <ClassicSceneStage scene={visibleStage} />}
+      {effectsReady && <SkyEffects scene={visibleStage} reduced={!!reduced} settings={sky[visibleStage]} />}<RainAtmosphere rain={rain} scene={visibleStage} />
     </div>
     <div className="window-drag-region" data-app-region="drag" aria-hidden="true" />
     <div className="scene-wash" aria-hidden="true" />
@@ -214,8 +214,8 @@ export function ScenePanel({ snapshot, send, error, openSettings, demo, settings
 
     {!settingsOpen && <AnimatePresence initial={false}>{weatherOpen && <Suspense key="weather" fallback={null}><WeatherPanel city={city} weather={weather} reduced={!!reduced} chooseLocation={chooseWeatherLocation} /></Suspense>}</AnimatePresence>}
     {children}
-    <SettingsMorphSurface anchorKey={barStyle} />
-    {rain > 0 && !reduced && <WeatherRainOverlay rain={rain} settingsOpen={settingsOpen} background={style} />}
+    <SettingsMorphSurface />
+    {effectsReady && rain > 0 && !reduced && <WeatherRainOverlay rain={rain} settingsOpen={settingsOpen} background={style} />}
     {missing && <p className="scene-missing" role="status">{missing}</p>}
     {demo && <p className="scene-demo" role="status">{t('此浏览器预览只展示界面，不控制硬件。')}</p>}
     {(snapshot.Warning || snapshot.Error || error || snapshot.Displays.some(d => d.Error)) && <p className="scene-alert" role="alert"><AlertCircle />{[snapshot.Warning, snapshot.Error, error, ...snapshot.Displays.filter(d => d.Error).map(d => d.Error)].filter(Boolean).join(' · ')}</p>}

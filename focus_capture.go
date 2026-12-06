@@ -1,6 +1,7 @@
 package main
 
 import (
+	"slices"
 	"time"
 
 	"myscreen/internal/desktop"
@@ -19,6 +20,7 @@ func (n *NativeBackend) updateComputerUsePause(visible bool, now time.Time) bool
 		if !wasPaused {
 			clear(n.focus)
 			n.lastDesktopAt = time.Time{}
+			n.nextDesktopProbe = time.Time{}
 		}
 	} else if wasPaused && now.Sub(n.lastComputerUse) >= computerUseEndGrace {
 		n.lastComputerUse = time.Time{}
@@ -26,30 +28,72 @@ func (n *NativeBackend) updateComputerUsePause(visible bool, now time.Time) bool
 	return !n.lastComputerUse.IsZero()
 }
 
+func (n *NativeBackend) focusActive() bool {
+	if n.desktop == nil || !n.settings.FocusEnabled || n.paused || n.outsideConsole {
+		return false
+	}
+	for _, d := range n.worker.Displays {
+		if !d.Primary && (n.settings.ControlledDisplayIds == nil || slices.Contains(n.settings.ControlledDisplayIds, d.Id)) {
+			return true
+		}
+	}
+	return false
+}
+
+type focusSnapshotStatus struct {
+	computerUse bool
+	warning     string
+}
+
+func (n *NativeBackend) focusSnapshotStatus() focusSnapshotStatus {
+	return focusSnapshotStatus{!n.lastComputerUse.IsZero(), n.currentWarning()}
+}
+
+func (n *NativeBackend) submitFocusMasks(masks []desktop.Mask) error {
+	if len(masks) == 0 && !n.focusMasksDirty {
+		return nil
+	}
+	err := n.desktop.SetMasks(masks)
+	n.focusMasksDirty = len(masks) != 0 || err != nil
+	return err
+}
+
 func (n *NativeBackend) tickFocus(now time.Time) error {
 	if n.desktop == nil {
 		return nil
 	}
-	if !n.settings.FocusEnabled || n.paused {
+	if !n.focusActive() {
 		clear(n.focus)
+		n.lastDesktop = desktop.DesktopState{}
 		n.lastDesktopAt = time.Time{}
+		n.nextDesktopProbe = time.Time{}
 		n.focusCaptureErr = ""
 		n.lastComputerUse = time.Time{}
-		return n.desktop.SetMasks(nil)
+		return n.submitFocusMasks(nil)
 	}
 	visible, err := n.desktop.ComputerUseVisible()
 	if err != nil {
 		n.acceptFocusCapture(desktop.DesktopState{}, err, now)
-		return n.desktop.SetMasks(nil)
+		return n.submitFocusMasks(nil)
 	}
 	if n.updateComputerUsePause(visible, now) {
-		return n.desktop.SetMasks(nil)
+		return n.submitFocusMasks(nil)
 	}
-	if now.Sub(n.lastDesktopAt) >= 250*time.Millisecond {
+	if !now.Before(n.nextDesktopProbe) {
+		n.nextDesktopProbe = now.Add(250 * time.Millisecond)
 		state, err := n.desktop.CaptureDesktopState()
 		if !n.acceptFocusCapture(state, err, now) {
-			return n.desktop.SetMasks(nil)
+			return n.submitFocusMasks(nil)
 		}
+	} else if n.lastDesktopAt.IsZero() {
+		return n.submitFocusMasks(nil) // Never reuse data after a failed probe.
+	} else {
+		x, y, err := n.desktop.FocusCursor()
+		if err != nil {
+			n.acceptFocusCapture(desktop.DesktopState{}, err, now)
+			return n.submitFocusMasks(nil)
+		}
+		n.lastDesktop.X, n.lastDesktop.Y = x, y
 	}
 	state := n.lastDesktop
 	var masks []desktop.Mask
@@ -62,7 +106,7 @@ func (n *NativeBackend) tickFocus(now time.Time) error {
 			masks = append(masks, desktop.Mask{Display: d.GDI, Bounds: desktop.Rect{Left: bounds.Left, Top: bounds.Top, Right: bounds.Right, Bottom: bounds.Bottom}, Opacity: .999})
 		}
 	}
-	return n.desktop.SetMasks(masks)
+	return n.submitFocusMasks(masks)
 }
 
 // Called under the backend lock. A failed desktop read must not reuse cursor
@@ -75,7 +119,7 @@ func (n *NativeBackend) acceptFocusCapture(state desktop.DesktopState, err error
 		n.focusCaptureErr = err.Error()
 		n.lastDesktop = desktop.DesktopState{}
 		n.lastDesktopAt = time.Time{}
-		n.focus = map[string]domain.FocusState{}
+		clear(n.focus)
 	} else {
 		n.lastDesktop = state
 		n.lastDesktopAt = now
@@ -87,6 +131,12 @@ func (n *NativeBackend) acceptFocusCapture(state desktop.DesktopState, err error
 }
 
 func (n *NativeBackend) currentWarning() string {
+	if n.outsideConsole {
+		return "不在物理控制台，已撤销输入和遮罩"
+	}
+	if n.core.conflict {
+		return errHardwareScope.Error()
+	}
 	if n.warning != "" {
 		return n.warning
 	}

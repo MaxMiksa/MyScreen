@@ -3,8 +3,11 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import type { Settings, Snapshot } from './control'
 import type { Send } from '@/App'
 import { readAirOpacity, readSceneBarStyle, readStageStyle, writeAirOpacity, writeSceneBarStyle, writeStageStyle } from './stage-preference'
-import { readSkyPreferences, writeSkyPreferences } from './sky-preference'
+import { previewSkyPreferences, readSkyPreferences, writeSkyPreferences } from './sky-preference'
+import type { SkySettings } from './sky-preference'
+import type { StageKey } from '@/components/scene-panel'
 import { readWeatherPreference, writeWeatherPreference } from './weather'
+import { latestAnimationFrame } from './animation-frame'
 
 function createDraft(settings: Settings) {
   return {
@@ -41,12 +44,16 @@ export function useSettingsHistory(snapshot: Snapshot, send: Send) {
   const [saving, setSaving] = useState(false)
   const [hasFailure, setHasFailure] = useState(false)
 
-  const commit = useCallback((next: History) => {
+  const commit = useCallback((next: History, skyPreviewOnly = false) => {
     current.current = next
     failed.current = false
     setHasFailure(false)
     setHistory(next)
     setStatus('正在保存…')
+    if (skyPreviewOnly) {
+      previewSkyPreferences(next.present.appearance.sky)
+      return
+    }
     try {
       writeStageStyle(next.present.appearance.stage)
       writeSceneBarStyle(next.present.appearance.bar)
@@ -60,22 +67,43 @@ export function useSettingsHistory(snapshot: Snapshot, send: Send) {
     }
   }, [])
 
+  const [skyFrame] = useState(() => latestAnimationFrame<() => void>(apply => apply()))
+  useEffect(() => skyFrame.cancel, [skyFrame])
+  function changeSky(scene: StageKey, update: (sky: SkySettings) => SkySettings) {
+    skyFrame.push(() => {
+      const old = current.current
+      const appearance = old.present.appearance
+      const value = update(appearance.sky[scene])
+      if (value === appearance.sky[scene]) return
+      const present = { ...old.present, appearance: { ...appearance, sky: { ...appearance.sky, [scene]: value } } }
+      commit({ past: remember(old), present, future: [] }, true)
+    })
+  }
+
   const flush = useCallback((retry = false): Promise<boolean> => {
+    skyFrame.flush()
     if (flight.current) return flight.current
     if (retry) failed.current = false
     if (failed.current) return Promise.resolve(false)
     const task = async () => {
       setSaving(true)
       try {
-        const appearance = current.current.present.appearance
-        writeStageStyle(appearance.stage)
-        writeSceneBarStyle(appearance.bar)
-        writeAirOpacity(appearance.air)
-        writeWeatherPreference(appearance.weather)
-        writeSkyPreferences(appearance.sky)
-        while (fingerprint(settingsOf(current.current.present)) !== fingerprint(saved.current)) {
-          const draft = current.current.present
-          const settings = { ...settingsOf(draft), Revision: saved.current.Revision }
+        let lastAppearance: Draft['appearance'] | undefined
+        for (;;) {
+          const draft = current.current.present, { appearance } = draft
+          // A native write may outlast the debounce or a close request. Drain
+          // newer local-only edits too before resolving that same save flight.
+          if (appearance !== lastAppearance) {
+            writeStageStyle(appearance.stage)
+            writeSceneBarStyle(appearance.bar)
+            writeAirOpacity(appearance.air)
+            writeWeatherPreference(appearance.weather)
+            writeSkyPreferences(appearance.sky)
+            lastAppearance = appearance
+          }
+          const settings = settingsOf(draft)
+          if (fingerprint(settings) === fingerprint(saved.current)) break
+          settings.Revision = saved.current.Revision
           const result = await send({ Action: 'save', Settings: settings })
           if (!result) {
             failed.current = true
@@ -97,7 +125,7 @@ export function useSettingsHistory(snapshot: Snapshot, send: Send) {
     }
     flight.current = task().finally(() => { flight.current = null })
     return flight.current
-  }, [send])
+  }, [send, skyFrame])
 
   useEffect(() => {
     const timer = window.setTimeout(() => void flush(), 500)
@@ -116,6 +144,7 @@ export function useSettingsHistory(snapshot: Snapshot, send: Send) {
   }, [snapshot.Settings, saving])
 
   function change(update: (draft: Draft) => void) {
+    skyFrame.flush()
     const old = current.current
     const next = structuredClone(old.present)
     update(next)
@@ -125,16 +154,19 @@ export function useSettingsHistory(snapshot: Snapshot, send: Send) {
     }
   }
   function undo() {
+    skyFrame.flush()
     const old = current.current
     if (old.past.length) commit({ past: old.past.slice(0, -1), present: old.past.at(-1)!, future: [old.present, ...old.future] })
   }
   function redo() {
+    skyFrame.flush()
     const old = current.current
     if (old.future.length) commit({ past: remember(old), present: old.future[0], future: old.future.slice(1) })
   }
   function reload() {
+    skyFrame.flush()
     saved.current = snapshot.Settings
     commit({ past: remember(current.current), present: createDraft(snapshot.Settings), future: [] })
   }
-  return { draft: history.present, change, undo, redo, reload, flush, saving, status, hasFailure, canUndo: !!history.past.length, canRedo: !!history.future.length }
+  return { draft: history.present, change, changeSky, finishSkySlide: skyFrame.flush, undo, redo, reload, flush, saving, status, hasFailure, canUndo: !!history.past.length, canRedo: !!history.future.length }
 }

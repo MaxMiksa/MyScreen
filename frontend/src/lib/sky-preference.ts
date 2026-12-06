@@ -18,9 +18,9 @@ function percent(value: unknown, fallback: number) {
   return typeof value === 'number' && Number.isFinite(value) ? Math.round(Math.max(0, Math.min(100, value))) : fallback
 }
 
-export function readSkyPreferences(): SkyPreferences {
+function decodeSkyPreferences(text: string | null): SkyPreferences {
   let stored: Partial<SkyPreferences> = {}
-  try { stored = JSON.parse(localStorage.getItem(SKY_KEY) ?? '{}') ?? {} } catch { /* Keep malformed storage untouched until an explicit edit. */ }
+  try { stored = JSON.parse(text ?? '{}') ?? {} } catch { /* Keep malformed storage untouched until an explicit edit. */ }
   return Object.fromEntries(skyScenes.map(scene => {
     const value = stored?.[scene]
     return [scene, {
@@ -42,20 +42,34 @@ export function readSkyPreferences(): SkyPreferences {
 }
 
 const preferenceText = () => { try { return localStorage.getItem(SKY_KEY) } catch { return null } }
+let previewPreferences: SkyPreferences | null = null
+const snapshot = () => previewPreferences ?? preferenceText()
+export function readSkyPreferences() {
+  const value = snapshot()
+  return typeof value === 'object' && value !== null ? value : decodeSkyPreferences(value)
+}
 function subscribe(listener: () => void) {
   window.addEventListener(SKY_EVENT, listener)
   window.addEventListener('storage', listener)
   return () => { window.removeEventListener(SKY_EVENT, listener); window.removeEventListener('storage', listener) }
 }
 export function useSkyPreferences() {
-  const text = useSyncExternalStore(subscribe, preferenceText)
-  return useMemo(() => { void text; return readSkyPreferences() }, [text])
+  const value = useSyncExternalStore(subscribe, snapshot)
+  return useMemo(() => typeof value === 'object' && value !== null ? value : decodeSkyPreferences(value), [value])
+}
+
+export function previewSkyPreferences(value: SkyPreferences) {
+  if (previewPreferences === value) return
+  previewPreferences = value
+  window.dispatchEvent(new Event(SKY_EVENT))
 }
 
 export function writeSkyPreferences(value: SkyPreferences) {
   const encoded = JSON.stringify(value)
-  if (localStorage.getItem(SKY_KEY) === encoded) return
-  localStorage.setItem(SKY_KEY, encoded)
+  const changed = localStorage.getItem(SKY_KEY) !== encoded
+  if (changed) localStorage.setItem(SKY_KEY, encoded)
+  if (!changed && !previewPreferences) return
+  previewPreferences = null
   window.dispatchEvent(new Event(SKY_EVENT))
 }
 

@@ -15,6 +15,60 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+func TestSystemRelativeStepUsesOneEndpointLeaseInWorker(t *testing.T) {
+	c, err := startController(func() (*worker, func(), error) {
+		return &worker{}, func() {}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	for _, changeAt := range []int{0, 1, 2} {
+		opens, reads, writes, checks, releases := 0, 0, 0, 0, 0
+		value := 97.0
+		delta := 4.0
+		state, err := c.call(func(*worker) (State, error) {
+			open := func() (systemEndpoint, error) {
+				opens++
+				return systemEndpoint{
+					id: "default", name: "speakers",
+					read: func(s *State) error {
+						reads++
+						s.Percent, s.Muted = value, true
+						return nil
+					},
+					write: func(percent float64, _ unsafe.Pointer) error {
+						writes++
+						value = percent
+						return nil
+					},
+					close: func() { releases++ },
+				}, nil
+			}
+			check := func(id string) error {
+				checks++
+				if id != "default" || checks == changeAt {
+					return ErrDeviceChanged
+				}
+				return nil
+			}
+			return transactSystemVolume(open, check, allow, nil, nil, &delta)
+		})
+		if opens != 1 || releases != 1 || !state.Muted || state.Name != "speakers" {
+			t.Fatalf("not one endpoint lease: opens=%d releases=%d state=%+v", opens, releases, state)
+		}
+		if changeAt == 1 {
+			if !errors.Is(err, ErrDeviceChanged) || errors.Is(err, ErrPartialWrite) || checks != 1 || writes != 0 || reads != 1 {
+				t.Fatalf("prewrite endpoint change: checks=%d writes=%d reads=%d error=%v", checks, writes, reads, err)
+			}
+		} else if checks != 2 || writes != 1 || reads != 2 || state.Percent != 100 ||
+			changeAt == 0 && err != nil || changeAt == 2 && (!errors.Is(err, ErrPartialWrite) || !errors.Is(err, ErrDeviceChanged)) {
+			t.Fatalf("changeAt=%d checks=%d writes=%d reads=%d state=%+v error=%v", changeAt, checks, writes, reads, state, err)
+		}
+	}
+}
+
 func TestWorkerSerializesAndPinsCOMLifetime(t *testing.T) {
 	var owner uint32
 	var cleaned atomic.Bool

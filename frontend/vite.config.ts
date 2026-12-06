@@ -21,8 +21,30 @@ function excludeDevelopmentAssets(): Plugin {
   }
 }
 
+function guardPanelEntry(): Plugin {
+  const deferred = /\/src\/(?:components\/(?:settings-editor|schedule-chart|live-scene-stage|sky-canvas)|lib\/(?:weather-city-search|wind-rain-runtime))\.[jt]sx?$|\/node_modules\/(?:three|three\.quarks|@pmndrs\/vanilla)\//
+  return {
+    name: 'guard-panel-entry',
+    apply: 'build',
+    generateBundle(_options, bundle) {
+      const checked = new Set<string>()
+      const visit = (name: string) => {
+        if (checked.has(name)) return
+        checked.add(name)
+        const chunk = bundle[name]
+        if (chunk?.type !== 'chunk') return
+        for (const id of chunk.moduleIds) if (deferred.test(id.replaceAll('\\', '/'))) {
+          this.error(`Deferred panel module in the eager entry graph: ${id}`)
+        }
+        chunk.imports.forEach(visit)
+      }
+      for (const chunk of Object.values(bundle)) if (chunk.type === 'chunk' && chunk.isEntry) visit(chunk.fileName)
+    },
+  }
+}
+
 export default defineConfig({
-  plugins: [react(), tailwindcss(), excludeDevelopmentAssets(), { name: 'dev-policy', transformIndexHtml(html, context) { return context.server ? html.replace(/<meta http-equiv="Content-Security-Policy"[^>]*\/>/, '') : html } }],
+  plugins: [react(), tailwindcss(), excludeDevelopmentAssets(), guardPanelEntry(), { name: 'dev-policy', transformIndexHtml(html, context) { return context.server ? html.replace(/<meta http-equiv="Content-Security-Policy"[^>]*\/>/, '') : html } }],
   resolve: { dedupe: ['three'], alias: { '@': fileURLToPath(new URL('./src', import.meta.url)) } },
   server: { host: '127.0.0.1', port: 5183, strictPort: true, hmr: { host: '127.0.0.1', port: 5183, protocol: 'ws' } },
 })

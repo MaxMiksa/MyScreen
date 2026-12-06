@@ -16,6 +16,7 @@ import (
 )
 
 var (
+	focusIsWindow        = u32.NewProc("IsWindow")
 	focusIsWindowVisible = u32.NewProc("IsWindowVisible")
 	focusIsIconic        = u32.NewProc("IsIconic")
 	focusGetClassNameW   = u32.NewProc("GetClassNameW")
@@ -132,6 +133,17 @@ func (c *Controller) CaptureDesktopState() (DesktopState, error) {
 	err := c.call(func() error { var err error; state, err = captureState(); return err })
 	return state, err
 }
+
+// FocusCursor uses the controller thread's DPI context. Occupancy can be
+// refreshed less often without delaying cursor entry/exit.
+func (c *Controller) FocusCursor() (int32, int32, error) {
+	var p point
+	if err := c.call(func() error { return boolCall(getCursor, uintptr(unsafe.Pointer(&p))) }); err != nil {
+		return 0, 0, err
+	}
+	return p.X, p.Y, nil
+}
+
 func captureState() (DesktopState, error) {
 	if !isConsole() {
 		return DesktopState{}, ErrNotConsole
@@ -210,6 +222,52 @@ func enumOccupancy(hwnd, token uintptr) uintptr {
 	return 1
 }
 
+// Both sets have unique display names after validation. Comparing every
+// committed entry also rejects duplicate input, without constructing a map.
+func sameMaskSpecs(committed, requested []Mask) bool {
+	if len(committed) != len(requested) {
+		return false
+	}
+	for _, a := range committed {
+		found := false
+		for _, b := range requested {
+			if a.Bounds == b.Bounds && a.Opacity == b.Opacity && strings.EqualFold(a.Display, b.Display) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
+}
+
+func (c *Controller) masksStillShown() bool {
+	for _, h := range c.masks {
+		if !c.validMaskWindow(h) {
+			return false
+		}
+		shown, _, _ := focusIsWindowVisible.Call(h)
+		if shown == 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func (c *Controller) validMaskWindow(h uintptr) bool {
+	owner, owned := windowOwners.Load(h)
+	if !owned || owner != c {
+		return false
+	}
+	ok, _, _ := focusIsWindow.Call(h)
+	if ok == 0 {
+		windowOwners.Delete(h)
+	}
+	return ok != 0
+}
+
 // SetMasks represents the complete desired set, not a patch. Only exact current
 // secondary rectangles are accepted; nil removes every mask. Windows are reused.
 func (c *Controller) SetMasks(masks []Mask) error {
@@ -221,6 +279,10 @@ func (c *Controller) SetMasks(masks []Mask) error {
 		if !isConsole() {
 			return errors.Join(ErrNotConsole, c.clearMasks())
 		}
+		if len(c.lastMasks) != 0 && sameMaskSpecs(c.lastMasks, masks) && c.masksStillShown() {
+			return nil
+		}
+		c.lastMasks = nil
 		displays, err := captureDisplays()
 		if err != nil {
 			return errors.Join(err, c.clearMasks())
@@ -249,6 +311,10 @@ func (c *Controller) SetMasks(masks []Mask) error {
 		// Topology observed here is also used by the watchdog.
 		c.acceptDisplays(withCapabilities(displays, c.options))
 		for name, h := range c.masks {
+			if !c.validMaskWindow(h) {
+				delete(c.masks, name)
+				continue
+			}
 			m, keep := wanted[name]
 			if keep && m.Opacity > 0 {
 				continue
@@ -288,12 +354,20 @@ func (c *Controller) SetMasks(masks []Mask) error {
 		if err := c.updateScopeTimer(); err != nil {
 			return errors.Join(err, c.clearMasks())
 		}
+		c.lastMasks = masks
 		return nil
 	})
 }
 func (c *Controller) clearMasks() error {
+	c.lastMasks = nil
 	var result error
 	for name, h := range c.masks {
+		if !c.validMaskWindow(h) {
+			delete(c.masks, name)
+			continue
+		}
+		// Hide immediately even if destruction fails; the watchdog can retry.
+		showWindow.Call(h, 0)
 		if err := c.destroy(h); err != nil {
 			result = errors.Join(result, err)
 		} else {

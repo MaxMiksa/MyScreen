@@ -163,7 +163,10 @@ func windowProc(hwnd uintptr, msg uint32, wp, lp uintptr) uintptr {
 				return 0
 			}
 		case wmDisplayChange:
-			c.refreshDisplays()
+			if hwnd == c.window {
+				c.lastMasks = nil
+				c.refreshDisplays()
+			}
 		case 0x0015, 0x001a, 0x031a: // System color/settings/theme changes.
 			if c.feedbackVisible {
 				u32.NewProc("InvalidateRect").Call(c.feedbackWindow, 0, 0)

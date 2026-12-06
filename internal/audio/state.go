@@ -35,6 +35,17 @@ func validatePercent(percent float64) error {
 	return nil
 }
 
+func validateDelta(delta float64) error {
+	if math.IsNaN(delta) || math.IsInf(delta, 0) {
+		return fmt.Errorf("audio step must be finite: %v", delta)
+	}
+	return nil
+}
+
+func stepPercent(current, delta float64) float64 {
+	return min(100, max(0, current+delta))
+}
+
 type process struct {
 	id, parent, session uint32
 	image               string
@@ -95,8 +106,17 @@ type mixerSession interface {
 // mix preflights the whole set, then checks identity immediately before every
 // write. It never rescales sessions relative to their individual previous values.
 func mix(sessions []mixerSession, percent *float64, guard func() error) (State, error) {
+	return mixVolume(sessions, percent, nil, guard)
+}
+
+func mixVolume(sessions []mixerSession, percent, delta *float64, guard func() error) (State, error) {
 	if percent != nil {
 		if err := validatePercent(*percent); err != nil {
+			return State{}, err
+		}
+	}
+	if delta != nil {
+		if err := validateDelta(*delta); err != nil {
 			return State{}, err
 		}
 	}
@@ -121,6 +141,10 @@ func mix(sessions []mixerSession, percent *float64, guard func() error) (State, 
 		state.Percent = math.Max(state.Percent, value)
 		state.Muted = state.Muted && muted
 	}
+	if delta != nil {
+		target := stepPercent(state.Percent, *delta)
+		percent = &target
+	}
 	if percent == nil {
 		return state, guard()
 	}
@@ -139,6 +163,12 @@ func mix(sessions []mixerSession, percent *float64, guard func() error) (State, 
 			return state, err
 		}
 		if err := s.set(*percent); err != nil {
+			return state, errors.Join(ErrPartialWrite, err)
+		}
+		if err := guard(); err != nil {
+			return state, errors.Join(ErrPartialWrite, err)
+		}
+		if err := s.validate(); err != nil {
 			return state, errors.Join(ErrPartialWrite, err)
 		}
 		value, muted, err := s.read()

@@ -5,9 +5,9 @@ import type { Ref } from 'react'
 import { motion } from 'motion/react'
 import { pageLabels } from '@/lib/i18n'
 import { useSettingsHistory } from '@/lib/settings-history'
-import { GlassStatus } from '@/components/scene-panel'
+import { sceneKeyByName } from '@/lib/scene-key'
 import { useSettingsMorph } from '@/components/settings-morph-context'
-import { Plus, Trash2, RefreshCw, RotateCcw, Undo2, Redo2, Check, LoaderCircle, CircleAlert, Monitor, Laptop, Sun, Thermometer } from 'lucide-react'
+import { Plus, Trash2, RefreshCw, RotateCcw, Undo2, Redo2, Check, LoaderCircle, CircleAlert, Link2, Unlink2, Pause, Play, AlertCircle, Monitor, Laptop, Sun, Thermometer } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Switch } from '@/components/ui/switch'
 import { Select } from '@/components/ui/select'
@@ -34,6 +34,31 @@ const shortcutKeys = [
   ...Array.from('ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789', label => ({ label, value: String(label.charCodeAt(0)) })),
   ...Array.from({ length: 12 }, (_, i) => ({ label: `F${i + 1}`, value: String(112 + i) })),
 ]
+function GlassStatus({ snapshot, error, send, sceneIds }: { snapshot: Snapshot; error: string; send: Send; sceneIds: Record<StageKey, string | null> }) {
+  const { t, message, sceneName, displayName } = useI18n()
+  const [linkPending, setLinkPending] = useState(false)
+  const supported = snapshot.Displays.filter(d => d.CanAdjustColor)
+  const linkLabel = snapshot.Settings.BrightnessLinkCalibration ? t('校准联动') : t('保持比例')
+  const status = [snapshot.Warning && message(snapshot.Warning), error && message(error), snapshot.Error && message(snapshot.Error),
+    ...snapshot.Displays.filter(d => d.Error).map(d => `${displayName(d.Name)} · ${message(d.Error ?? '')}`),
+    snapshot.Displays.length === 0 && t('正在检测显示器…')].filter(Boolean).join(' · ')
+  const extraScenes = snapshot.Settings.Scenes.filter(scene => !Object.values(sceneIds).includes(scene.Id) && !sceneKeyByName(scene))
+  return <div className="glass-status" role="status">
+    <div className="glass-status-source"><span>{t('当前来源')}</span><strong>{message(snapshot.Source)}</strong></div>
+    {status && <p className="glass-alert"><AlertCircle />{status}</p>}
+    <div className="glass-status-actions">
+      <Button variant="ghost" size="icon" aria-label={linkLabel} aria-pressed={snapshot.Settings.Linked} aria-busy={linkPending} title={snapshot.Settings.Linked ? t('解除亮度联动') : linkLabel}
+        disabled={linkPending || !snapshot.Settings.Linked && snapshot.Displays.filter(d => d.CanAdjust).length < 2}
+        onClick={() => { setLinkPending(true); void send({ Action: 'link', Value: snapshot.Settings.Linked ? 0 : 1 }).finally(() => setLinkPending(false)) }}>
+        {snapshot.Settings.Linked ? <Link2 /> : <Unlink2 />}<span>{t('亮度联动')}</span>
+      </Button>
+      <Button variant="ghost" size="icon" aria-label={snapshot.FocusPaused ? t('恢复专注') : t('暂停专注')} title={snapshot.FocusPaused ? t('恢复专注') : t('暂停专注')} onClick={() => void send({ Action: 'pause' })}>{snapshot.FocusPaused ? <Play /> : <Pause />}<span>{snapshot.FocusPaused ? t('恢复专注') : t('暂停专注')}</span></Button>
+      <Button variant="ghost" size="icon" aria-label={t('恢复原色')} title={t('恢复原色')} disabled={!supported.length || supported.every(d => d.Kelvin === null)} onClick={() => void send({ Action: 'restore-color' })}><RotateCcw /><span>{t('恢复原色')}</span></Button>
+    </div>
+    {extraScenes.length > 0 && <div className="glass-extra-scenes">{extraScenes.map(scene => <Button key={scene.Id} variant="ghost" onClick={() => void send({ Action: 'scene', Id: scene.Id })}>{sceneName(scene)}</Button>)}</div>}
+  </div>
+}
+
 export function SettingsEditor({ initialCitySearch, open, close, snapshot, send, ref }: { initialCitySearch?: boolean; open: boolean; close: () => void; snapshot: Snapshot; send: Send; ref: Ref<SettingsEditorHandle> }) {
   const { progress } = useSettingsMorph()
   const { t, sceneName, setLanguage, displayName, message: translateMessage } = useI18n()
@@ -50,7 +75,7 @@ export function SettingsEditor({ initialCitySearch, open, close, snapshot, send,
   }, [open, editingSky, skyScene])
   const navigation = useRef<HTMLElement>(null)
   const [weatherSearch, setWeatherSearch] = useState<WeatherSearchDraft>({ query: '', editing: !!initialCitySearch })
-  const { draft, change, undo, redo, reload, flush, saving, status, hasFailure, canUndo, canRedo } = useSettingsHistory(snapshot, send)
+  const { draft, change, changeSky, finishSkySlide, undo, redo, reload, flush, saving, status, hasFailure, canUndo, canRedo } = useSettingsHistory(snapshot, send)
   const shortcut = draft.WindowShortcut ?? defaultWindowShortcut
   const weatherCity = draft.appearance.weather.city
   const solarLocation = weatherCity ? { Name: weatherCity.name, Latitude: weatherCity.latitude, Longitude: weatherCity.longitude } : draft.SolarLocation ?? null
@@ -86,7 +111,8 @@ export function SettingsEditor({ initialCitySearch, open, close, snapshot, send,
   const deviceSend: Send = async command => await flush() ? send(command) : null
   return contentMounted ? <>
     <div className={`settings-content settings-page-${page}${editingSky ? ' settings-editing-sky' : ''}`} key={page}>
-    {editingSky && <SkySettingsEditor scene={skyScene} selectScene={setSkyScene} value={draft.appearance.sky} change={update => change(s => update(s.appearance.sky[skyScene]))} back={() => setSkyOpen(false)} seedsAvailable={stageStyle === 'live'} />}
+    {editingSky && <SkySettingsEditor scene={skyScene} selectScene={setSkyScene} value={draft.appearance.sky} change={update => change(s => update(s.appearance.sky[skyScene]))}
+      slide={update => changeSky(skyScene, update)} finishSlide={finishSkySlide} back={() => setSkyOpen(false)} seedsAvailable={stageStyle === 'live'} />}
     {page === 'displays' && <>
       <div className="device-brightness">{snapshot.Displays.map(display => <CurrentDisplay key={display.Id} display={display} send={deviceSend} />)}</div>
       <GlassStatus snapshot={snapshot} send={deviceSend} error="" sceneIds={{ morning: null, midday: null, dusk: null, night: null }} />

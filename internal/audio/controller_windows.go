@@ -146,29 +146,52 @@ func (c *Controller) SetSystemVolume(percent float64) (State, error) {
 }
 
 func (c *Controller) systemVolume(percent *float64) (State, error) {
+	return c.changeSystemVolume(percent, nil)
+}
+
+// StepSystemVolume updates the same endpoint it reads, in one worker job.
+func (c *Controller) StepSystemVolume(delta float64) (State, error) {
+	if err := validateDelta(delta); err != nil {
+		return State{}, err
+	}
+	return c.changeSystemVolume(nil, &delta)
+}
+
+func (c *Controller) changeSystemVolume(percent, delta *float64) (State, error) {
 	return c.call(func(w *worker) (State, error) {
-		if err := c.guard(); err != nil {
-			return State{}, err
-		}
-		device, err := defaultDevice(w.enumerator)
-		if err != nil {
-			return State{}, err
-		}
-		defer device.release()
-		id, err := deviceID(device)
-		if err != nil {
-			return State{}, err
-		}
-		if w.systemCheck != nil && id != w.systemCheck.deviceID {
-			return State{}, ErrDeviceChanged
-		}
-		volume, err := device.activate(&iidEndpointVolume)
-		if err != nil {
-			return State{}, err
-		}
-		defer volume.release()
-		state := State{Name: deviceName(device, id)}
-		read := func() error {
+		return transactSystemVolume(w.openSystemVolume, w.checkDefault, c.guard, w.systemCheck, percent, delta)
+	})
+}
+
+type systemEndpoint struct {
+	id, name string
+	read     func(*State) error
+	write    func(float64, unsafe.Pointer) error
+	close    func()
+}
+
+func (w *worker) openSystemVolume() (systemEndpoint, error) {
+	device, err := defaultDevice(w.enumerator)
+	if err != nil {
+		return systemEndpoint{}, err
+	}
+	id, err := deviceID(device)
+	if err != nil {
+		device.release()
+		return systemEndpoint{}, err
+	}
+	if w.systemCheck != nil && id != w.systemCheck.deviceID {
+		device.release()
+		return systemEndpoint{}, ErrDeviceChanged
+	}
+	volume, err := device.activate(&iidEndpointVolume)
+	if err != nil {
+		device.release()
+		return systemEndpoint{}, err
+	}
+	return systemEndpoint{
+		id: id, name: deviceName(device, id),
+		read: func(state *State) error {
 			var scalar float32
 			var mute int32
 			if err := hresult("GetMasterVolumeLevelScalar", volume.invoke(9, uintptr(unsafe.Pointer(&scalar)))); err != nil {
@@ -179,57 +202,81 @@ func (c *Controller) systemVolume(percent *float64) (State, error) {
 			}
 			state.Percent, state.Muted = float64(scalar)*100, mute != 0
 			return validatePercent(state.Percent)
-		}
-		if err := read(); err != nil {
-			return State{}, err
-		}
-		if percent != nil {
-			if err := c.guard(); err != nil {
-				return state, err
-			}
-			if err := w.checkDefault(id); err != nil {
-				return state, err
-			}
-			if err := c.guard(); err != nil {
-				return state, err
-			}
-			var context uintptr
-			if check := w.systemCheck; check != nil {
-				if err := read(); err != nil {
-					return state, err
-				}
-				if err := check.before(state); err != nil {
-					return state, err
-				}
-				context = uintptr(unsafe.Pointer(&check.observer.context))
-				check.attempted = true
-				check.expected.Percent = float64(float32(*percent/100)) * 100
-			}
+		},
+		write: func(percent float64, context unsafe.Pointer) error {
 			// On amd64 SyscallN copies argument bits into the float registers.
-			if err := hresult("SetMasterVolumeLevelScalar", volume.invoke(7, uintptr(math.Float32bits(float32(*percent/100))), context)); err != nil {
-				return state, errors.Join(ErrPartialWrite, err)
-			}
-			if err := read(); err != nil {
-				return state, errors.Join(ErrPartialWrite, err)
-			}
-			if math.Abs(state.Percent-*percent) > 0.5 {
-				return state, errors.Join(ErrPartialWrite, errors.New("endpoint volume readback did not match requested percentage"))
-			}
-			if check := w.systemCheck; check != nil {
-				if check.observer.external.Load() || state.Muted != check.expected.Muted {
-					return state, errors.Join(ErrPartialWrite, errValidationExternal)
-				}
-				check.expected = state
-			}
-		}
-		if err := w.checkDefault(id); err != nil {
-			if percent != nil {
-				err = errors.Join(ErrPartialWrite, err)
-			}
+			return hresult("SetMasterVolumeLevelScalar", volume.invoke(7, uintptr(math.Float32bits(float32(percent/100))), uintptr(context)))
+		},
+		close: func() { volume.release(); device.release() },
+	}, nil
+}
+
+func transactSystemVolume(open func() (systemEndpoint, error), checkDefault func(string) error,
+	guard func() error, validation *systemValidation, percent, delta *float64) (State, error) {
+	if err := guard(); err != nil {
+		return State{}, err
+	}
+	endpoint, err := open()
+	if err != nil {
+		return State{}, err
+	}
+	defer endpoint.close()
+	state := State{Name: endpoint.name}
+	if err := endpoint.read(&state); err != nil {
+		return State{}, err
+	}
+	if delta != nil {
+		target := stepPercent(state.Percent, *delta)
+		percent = &target
+	}
+	if percent != nil {
+		if err := guard(); err != nil {
 			return state, err
 		}
-		return state, nil
-	})
+		if err := checkDefault(endpoint.id); err != nil {
+			return state, err
+		}
+		if err := guard(); err != nil {
+			return state, err
+		}
+		var context unsafe.Pointer
+		if check := validation; check != nil {
+			if err := endpoint.read(&state); err != nil {
+				return state, err
+			}
+			if err := check.before(state); err != nil {
+				return state, err
+			}
+			context = unsafe.Pointer(&check.observer.context)
+			check.attempted = true
+			check.expected.Percent = float64(float32(*percent/100)) * 100
+		}
+		if err := endpoint.write(*percent, context); err != nil {
+			return state, errors.Join(ErrPartialWrite, err)
+		}
+		if err := guard(); err != nil {
+			return state, errors.Join(ErrPartialWrite, err)
+		}
+		if err := endpoint.read(&state); err != nil {
+			return state, errors.Join(ErrPartialWrite, err)
+		}
+		if math.Abs(state.Percent-*percent) > 0.5 {
+			return state, errors.Join(ErrPartialWrite, errors.New("endpoint volume readback did not match requested percentage"))
+		}
+		if check := validation; check != nil {
+			if check.observer.external.Load() || state.Muted != check.expected.Muted {
+				return state, errors.Join(ErrPartialWrite, errValidationExternal)
+			}
+			check.expected = state
+		}
+	}
+	if err := checkDefault(endpoint.id); err != nil {
+		if percent != nil {
+			err = errors.Join(ErrPartialWrite, err)
+		}
+		return state, err
+	}
+	return state, nil
 }
 
 func (w *worker) checkDefault(expected string) error {
@@ -260,6 +307,18 @@ func (c *Controller) SetApplicationVolume(hwnd uintptr, percent float64) (State,
 }
 
 func (c *Controller) applicationVolume(hwnd uintptr, percent *float64) (State, error) {
+	return c.changeApplicationVolume(hwnd, percent, nil)
+}
+
+// StepApplicationVolume discovers and pins one foreground session set per job.
+func (c *Controller) StepApplicationVolume(hwnd uintptr, delta float64) (State, error) {
+	if err := validateDelta(delta); err != nil {
+		return State{}, err
+	}
+	return c.changeApplicationVolume(hwnd, nil, &delta)
+}
+
+func (c *Controller) changeApplicationVolume(hwnd uintptr, percent, delta *float64) (State, error) {
 	if c == nil || c.stopping.Load() {
 		return State{}, ErrClosed
 	}
@@ -306,7 +365,7 @@ func (c *Controller) applicationVolume(hwnd uintptr, percent *float64) (State, e
 		for i, s := range sessions {
 			mixer[i] = s
 		}
-		state, err := mix(mixer, percent, guard)
+		state, err := mixVolume(mixer, percent, delta, guard)
 		state.ProcessID, state.Name = target.pid, imageName(target.pin.info.image)
 		return state, err
 	})

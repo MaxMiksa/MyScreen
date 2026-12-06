@@ -9,14 +9,14 @@ import (
 func TestDispatcherPreservesBarriersAndLatestSlider(t *testing.T) {
 	started, release := make(chan struct{}), make(chan struct{})
 	var applied []string
-	d := newDispatcher(func(r Request) (map[string]any, error) {
+	d := newDispatcher(func(r Request) (any, error) {
 		if r.Action == "first" {
 			close(started)
 			<-release
 		}
 		applied = append(applied, r.TraceID)
 		return map[string]any{"applied": r.TraceID}, nil
-	}, nil)
+	}, nil, false)
 	var replies sync.WaitGroup
 	send := func(action, id, trace string) {
 		replies.Add(1)

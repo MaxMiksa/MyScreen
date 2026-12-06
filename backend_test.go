@@ -18,7 +18,7 @@ func TestSolarTimesReadOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	times, ok := result["SolarTimes"].(*domain.SolarTimes)
+	times, ok := result.(map[string]any)["SolarTimes"].(*domain.SolarTimes)
 	if !ok || times.Sunrise == nil || times.Sunset == nil {
 		t.Fatal("missing solar times")
 	}
@@ -56,19 +56,19 @@ func TestMockPersistenceConflictAndSnapshotIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	settings := old["Settings"].(map[string]any)
+	settings := old.(map[string]any)["Settings"].(map[string]any)
 	settings["Language"] = "en"
 	saved, err := b.Request(Request{Action: "save", Settings: settings})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if old["Settings"].(map[string]any)["Revision"] != float64(0) {
+	if old.(map[string]any)["Settings"].(map[string]any)["Revision"] != float64(0) {
 		t.Fatal("previous snapshot mutated")
 	}
 	if _, err = b.Request(Request{Action: "save", Settings: settings}); err == nil {
 		t.Fatal("stale draft accepted")
 	}
-	savedSettings := saved["Settings"].(map[string]any)
+	savedSettings := saved.(map[string]any)["Settings"].(map[string]any)
 	savedSettings["LaunchOnStartup"] = true
 	if _, err = b.Request(Request{Action: "save", Settings: savedSettings}); err == nil {
 		t.Fatal("startup write allowed")
@@ -78,7 +78,7 @@ func TestMockPersistenceConflictAndSnapshotIsolation(t *testing.T) {
 		t.Fatal(err)
 	}
 	state, _ := reopened.Request(Request{Action: "snapshot"})
-	if state["Settings"].(map[string]any)["Language"] != "en" {
+	if state.(map[string]any)["Settings"].(map[string]any)["Language"] != "en" {
 		t.Fatal("settings not persisted")
 	}
 	before, _ := json.Marshal(b.state)

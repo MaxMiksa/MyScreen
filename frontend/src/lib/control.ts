@@ -13,19 +13,20 @@ export interface WindowShortcut { Enabled: boolean; Modifiers: number; Key: numb
 export const defaultWindowShortcut: WindowShortcut = { Enabled: true, Modifiers: 8, Key: 87 }
 export type ScheduleTransitionMode = 'after' | 'before' | 'center'
 export interface Settings extends SceneBehavior { SolarLocation?: SolarLocation; SchemaVersion: number; Revision: number; Language: Language; KeepSecondaryAwakeOnFullscreen: boolean; FocusDelaySeconds: number; ScheduleEnabled: boolean; ScheduleTransitionMinutes?: number; ScheduleTransitionMode?: ScheduleTransitionMode; LaunchOnStartup: boolean; WindowShortcut: WindowShortcut; TopEdgeBrightnessEnabled: boolean; BottomEdgeVolumeEnabled: boolean; EdgeWheelModifier: EdgeWheelModifier; Scenes: Scene[]; Schedule: PlanPoint[]; TemperatureBrightnessCalibrations?: Record<string, { Points: TemperatureBrightnessPoint[] }>; BrightnessLinkCalibration?: BrightnessLinkCalibration | null }
-export interface Snapshot { SolarTimes?: SolarTimes; Displays: Display[]; Settings: Settings; FocusPaused: boolean; Source: string; Error: string | null; Warning?: string | null; SystemLanguage?: string | null }
-export interface Request { SolarLocation?: SolarLocation; Action: string; Id?: string; Value?: number; Settings?: Settings }
+export interface Snapshot { stateVersion?: number; SolarTimes?: SolarTimes; Displays: Display[]; Settings: Settings; FocusPaused: boolean; Source: string; Error: string | null; Warning?: string | null; SystemLanguage?: string | null }
+export interface Request { sinceVersion?: number; SolarLocation?: SolarLocation; Action: string; Id?: string; Value?: number; Settings?: Settings }
 
 export function captureBehavior(settings: Settings): SceneBehavior {
   return structuredClone({ Linked: settings.Linked, LinkWeights: settings.LinkWeights,
     FocusEnabled: settings.FocusEnabled, ControlledDisplayIds: settings.ControlledDisplayIds ?? null })
 }
-type Reply = { Id: string; Snapshot?: Snapshot; Error?: string }
+type SnapshotResponse = Snapshot | { unchanged: true; stateVersion: number }
+type Reply = { Id: string; Snapshot?: SnapshotResponse; Error?: string }
 const inWails = location.hostname === 'wails.localhost'
 const runtimeURL = '/wails/runtime.js'
 const wailsRuntime = inWails ? import(/* @vite-ignore */ runtimeURL) : null
 export const isDesktop = inWails
-const pending = new Map<string, { resolve: (value: Snapshot) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout>; started: number; action: string }>()
+const pending = new Map<string, { resolve: (value: SnapshotResponse) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout>; started: number; action: string }>()
 window.addEventListener('myscreen-reply', ((event: CustomEvent<Reply>) => {
   const data = event.detail, task = pending.get(data.Id)
   if (!task) return
@@ -35,7 +36,9 @@ window.addEventListener('myscreen-reply', ((event: CustomEvent<Reply>) => {
   else if (data.Snapshot) task.resolve(data.Snapshot)
   else task.reject(new Error('控制核心未返回状态'))
 }) as EventListener)
-export async function request(Request: Request): Promise<Snapshot> {
+export function request(command: Request & { sinceVersion?: undefined }): Promise<Snapshot>
+export function request(command: Request): Promise<SnapshotResponse>
+export async function request(Request: Request): Promise<SnapshotResponse> {
   if (!wailsRuntime) throw new Error('浏览器预览未连接桌面程序')
   const runtime = await wailsRuntime
   const Id = crypto.randomUUID()

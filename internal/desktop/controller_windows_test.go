@@ -7,6 +7,9 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
 )
 
 // These tests only create the hidden notification window. They NEVER enable
@@ -128,6 +131,10 @@ func TestReadOnlyDesktopSnapshot(t *testing.T) {
 	if !isConsole() {
 		t.Skip("desktop snapshot is console-scoped")
 	}
+	var p point
+	if err := boolCall(getCursor, uintptr(unsafe.Pointer(&p))); errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+		t.Skip("test process cannot access the input desktop")
+	}
 	state, err := CaptureDesktopState()
 	if err != nil {
 		t.Fatal(err)
@@ -181,12 +188,16 @@ func TestCloseDrainsShellWorkerWithoutShowingOSD(t *testing.T) {
 	var once sync.Once
 	unblock := func() { once.Do(func() { close(release) }) }
 	defer unblock()
-	// A synthetic job tests worker lifetime; shell COM is never invoked.
-	c.submit.Lock()
-	c.osdStarted = true
-	go c.runOSD()
-	c.osdJobs <- command{fn: func() error { close(started); <-release; return nil }, done: make(chan error, 1)}
-	c.submit.Unlock()
+	cleaned := make(chan struct{})
+	failure := errors.New("late flyout failure")
+	// A synthetic flyout tests worker lifetime without calling shell COM.
+	if err := c.osd.enqueue(osdRequest{}, func() {
+		c.osd.run(func() (func(bool) error, func(), error) {
+			return func(bool) error { close(started); <-release; return failure }, func() { close(cleaned) }, nil
+		}, func(osdRequest) bool { return !c.closing.Load() }, c.report)
+	}); err != nil {
+		t.Fatal(err)
+	}
 	<-started
 	closed := make(chan error, 1)
 	go func() { closed <- c.Close() }()
@@ -208,5 +219,13 @@ func TestCloseDrainsShellWorkerWithoutShowingOSD(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("shell worker was not drained")
+	}
+	select {
+	case <-cleaned:
+	default:
+		t.Fatal("Close returned before releasing the flyout")
+	}
+	if err := <-c.Errors(); !errors.Is(err, failure) {
+		t.Fatalf("error channel closed before OSD drained: %v", err)
 	}
 }

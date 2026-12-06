@@ -1,5 +1,6 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useRef } from 'react'
 import type { StageKey } from '@/components/scene-panel'
+import { liveSceneSource } from '@/lib/scene-key'
 import seedPatches from '@/lib/seed-patches.json'
 import { advanceSeedFlow } from '@/lib/seed-motion'
 import type { SeedFlow, SeedMotion } from '@/lib/seed-motion'
@@ -8,12 +9,6 @@ import type { WeatherWind } from '@/lib/weather-wind'
 const WIDTH = 1672
 const HEIGHT = 941
 const DURATION = 1750
-const sources: Record<StageKey, string> = {
-  morning: '/scenes/live/morning.webp',
-  midday: '/scenes/live/midday.webp',
-  dusk: '/scenes/live/dusk.webp',
-  night: '/scenes/live/night.webp',
-}
 const maskSource = '/scenes/live/mask.webp'
 const seedPatchSource = '/scenes/live/seed-sky-patches.png'
 const seedCalls = (operation: string) => seedPatches.origins.map(([x, y], index) =>
@@ -264,7 +259,6 @@ function draw(runtime: StageRuntime, progress: number, capture = false) {
     runtime.canvas.dataset.seedPhase = runtime.seedPhase.toFixed(5)
     runtime.canvas.dataset.seedMotion = runtime.seedMotion
     runtime.canvas.dataset.rain = runtime.rain.toFixed(3)
-    resize(runtime)
   }
   gl.activeTexture(gl.TEXTURE0)
   gl.bindTexture(gl.TEXTURE_2D, runtime.current)
@@ -343,7 +337,7 @@ function captureCurrent(runtime: StageRuntime): WebGLTexture {
 async function createRuntime(canvas: HTMLCanvasElement, scene: StageKey, reduced: boolean, signal: AbortSignal): Promise<StageRuntime> {
   // Finish decoding before allocating GPU resources, so aborts cannot strand a context.
   const decoded = await Promise.allSettled([
-    loadImage(sources[scene], signal), loadImage(maskSource, signal), loadImage(seedPatchSource, signal),
+    loadImage(liveSceneSource(scene), signal), loadImage(maskSource, signal), loadImage(seedPatchSource, signal),
   ])
   const images = decoded.flatMap(result => result.status === 'fulfilled' ? [result.value] : [])
   try {
@@ -446,8 +440,13 @@ async function createRuntime(canvas: HTMLCanvasElement, scene: StageKey, reduced
     gl.deleteProgram(runtime.program)
     gl.getExtension('WEBGL_lose_context')?.loseContext()
   }
+  resize(runtime)
   draw(runtime, 1)
-  const resizeListener = () => { if (!signal.aborted && !document.hidden) draw(runtime, transitionProgress(runtime)) }
+  const resizeListener = () => {
+    if (signal.aborted || document.hidden) return
+    resize(runtime)
+    draw(runtime, transitionProgress(runtime))
+  }
   window.addEventListener('resize', resizeListener, { passive: true })
   signal.addEventListener('abort', () => window.removeEventListener('resize', resizeListener), { once: true })
   startAir(runtime, signal)
@@ -534,7 +533,7 @@ async function playTransition(runtime: StageRuntime, requested: StageKey, signal
   signal.addEventListener('abort', abort, { once: true })
   let image: HTMLImageElement | undefined
   try {
-    image = await loadImage(sources[requested], controller.signal)
+    image = await loadImage(liveSceneSource(requested), controller.signal)
     if (signal.aborted || controller.signal.aborted || requested !== runtime.wanted) return
     const previous = runtime.scene
     if (runtime.running && runtime.target) {
@@ -611,10 +610,9 @@ function configureSeedMotion(runtime: StageRuntime, motion: SeedMotion, wind: We
   runtime.seedRain = Math.max(0, Math.min(1, rain))
 }
 
-export function LiveSceneStage({ scene, reduced, rain = 0, seedMotion = 'float', seedWind = null, seedRain = 0 }: {
-  scene: StageKey; reduced: boolean; rain?: number; seedMotion?: SeedMotion; seedWind?: WeatherWind | null; seedRain?: number
+export function LiveSceneStage({ scene, reduced, rain = 0, seedMotion = 'float', seedWind = null, seedRain = 0, onFirstFrame }: {
+  scene: StageKey; reduced: boolean; rain?: number; seedMotion?: SeedMotion; seedWind?: WeatherWind | null; seedRain?: number; onFirstFrame: (painted: boolean) => void
 }) {
-  const [unavailable, setUnavailable] = useState(false)
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
   const runtimeRef = useRef<StageRuntime | null>(null)
   const signalRef = useRef<AbortController | null>(null)
@@ -633,13 +631,16 @@ export function LiveSceneStage({ scene, reduced, rain = 0, seedMotion = 'float',
       runtime.reduced = latestRef.current.reduced
       runtime.rain = latestRef.current.rain
       configureSeedMotion(runtime, latestRef.current.seedMotion, latestRef.current.seedWind, latestRef.current.seedRain)
-      if (!document.hidden) draw(runtime, transitionProgress(runtime))
+      if (!document.hidden) {
+        draw(runtime, transitionProgress(runtime))
+        canvas.style.removeProperty('visibility')
+        onFirstFrame(true)
+      }
       runtime.wanted = latestRef.current.scene
       if (idlePaused(runtime)) stopAir(runtime)
       void requestTransition(runtime, controller.signal)
     }).catch(error => {
       if (controller.signal.aborted) return
-      setUnavailable(true)
       console.warn(error)
     })
     return () => {
@@ -651,7 +652,7 @@ export function LiveSceneStage({ scene, reduced, rain = 0, seedMotion = 'float',
     }
     // The runtime is created once; scene/reduced changes are applied by the effect below.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [])
+  }, [onFirstFrame])
 
   useEffect(() => {
     latestRef.current = { scene, reduced, rain, seedMotion, seedWind, seedRain }
@@ -668,5 +669,5 @@ export function LiveSceneStage({ scene, reduced, rain = 0, seedMotion = 'float',
     void requestTransition(runtime, signal)
   }, [scene, reduced, rain, seedMotion, seedWind, seedRain])
 
-  return <canvas ref={canvasRef} className={`live-stage-canvas${unavailable ? ' live-stage-unavailable' : ''}`} style={unavailable ? { backgroundImage: `url('${sources[scene]}')` } : undefined} aria-hidden="true" />
+  return <canvas ref={canvasRef} className="live-stage-canvas" style={{ visibility: 'hidden' }} aria-hidden="true" />
 }

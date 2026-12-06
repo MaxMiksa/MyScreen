@@ -40,6 +40,7 @@ var adoptedBuild string
 const productName = "MyScreen"
 
 type Request struct {
+	SinceVersion  *uint64               `json:"sinceVersion,omitempty"`
 	SolarLocation *domain.SolarLocation `json:",omitempty"`
 	Action        string
 	Id            string
@@ -59,7 +60,6 @@ type Reply struct {
 type Host struct {
 	app                  *application.App
 	window               *application.WebviewWindow
-	backend              *Backend
 	mode                 string
 	dev                  bool
 	inspect              bool
@@ -76,7 +76,61 @@ type Host struct {
 	dispatch             *dispatcher
 }
 
+type startupTiming struct {
+	configMs, hardwareInitMs, audioDesktopMs, windowShortcutMs int64
+}
+
+// Reserve startup registration ahead of publishing the dispatcher, so settings
+// saves cannot race a stale launch preference into the registry.
+var startupRegistrationMu sync.Mutex
+
+type startupCheckTask struct {
+	mu      sync.Mutex
+	started bool
+	stopped bool
+	done    chan struct{}
+}
+
+func (t *startupCheckTask) startAfter(initialize func() (func(), error)) (bool, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.stopped || t.started {
+		return false, nil
+	}
+	t.started = true
+	startupRegistrationMu.Lock()
+	async := false
+	defer func() {
+		if !async {
+			startupRegistrationMu.Unlock()
+		}
+	}()
+	check, err := initialize()
+	if err != nil || check == nil {
+		return err == nil, err
+	}
+	t.done = make(chan struct{})
+	async = true
+	go func(done chan struct{}) {
+		defer close(done)
+		defer startupRegistrationMu.Unlock()
+		check()
+	}(t.done)
+	return true, nil
+}
+
+func (t *startupCheckTask) stop() {
+	t.mu.Lock()
+	t.stopped = true
+	done := t.done
+	t.mu.Unlock()
+	if done != nil {
+		<-done
+	}
+}
+
 func main() {
+	startupStart := time.Now()
 	win32.EnableDPI()
 	defaultMode := "mock"
 	productBuild := adoptedBuild == "true"
@@ -148,6 +202,7 @@ func main() {
 	root := profilePath(*production)
 	var backend *Backend
 	var ipc *ipcServer
+	var startupCheck startupCheckTask
 	host := &Host{mode: *mode, dev: *dev, inspect: *inspect != 0, production: *production}
 	appName := productName + " Dev"
 	if *production {
@@ -193,6 +248,7 @@ func main() {
 		}},
 		RawMessageHandler: host.receive,
 		OnShutdown: func() {
+			startupCheck.stop()
 			if ipc != nil {
 				ipc.close()
 			}
@@ -238,77 +294,116 @@ func main() {
 			host.app.Quit()
 			return
 		}
-		if err := prepareProfile(root, legacyProfilePath(*production)); err != nil {
-			log.Print(err)
-			host.app.Quit()
-			return
-		}
-		file, err := os.OpenFile(filepath.Join(root, "host-"+*mode+".jsonl"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
-		if err != nil {
-			log.Print(err)
-			host.app.Quit()
-			return
-		}
-		host.mu.Lock()
-		host.logfile = file
-		host.mu.Unlock()
-		backend, err = NewBackend(*mode, *writes, root)
-		if err != nil {
-			host.record("startup-failed", map[string]any{"error": err.Error()})
-			host.app.Quit()
-			return
-		}
-		host.backend = backend
-		if backend.native != nil {
-			backend.native.SetTrace(host.record)
-			backend.native.notify = func(message string) {
-				application.InvokeAsync(func() {
-					noticeErr := showTrayWarning(message)
-					host.record("tray-notice", map[string]any{"accepted": noticeErr == nil, "message": message, "error": errorText(noticeErr)})
-					if noticeErr != nil {
-						x, y := win32.CursorPosition()
-						backend.native.desktop.ShowFeedback(desktop.Feedback{Label: "应用音量", Value: "请先播放音频", HideProgress: true, X: x, Y: y})
-					}
-				})
+		ready, initErr := startupCheck.startAfter(func() (func(), error) {
+			configStart := time.Now()
+			if err := prepareProfile(root, legacyProfilePath(*production)); err != nil {
+				log.Print(err)
+				return nil, err
 			}
-			backend.native.production = *production
-			if *production && !*panelOnly {
-				backend.native.togglePanel = host.togglePanel
-				if err := backend.native.configureWindowShortcut(backend.native.settings.WindowShortcut); err != nil {
-					host.record("window-shortcut-error", map[string]any{"error": err.Error()})
-					backend.native.warning = "窗口快捷键启用失败：" + err.Error()
+			timing := startupTiming{configMs: time.Since(configStart).Milliseconds()}
+			file, err := os.OpenFile(filepath.Join(root, "host-"+*mode+".jsonl"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+			if err != nil {
+				log.Print(err)
+				return nil, err
+			}
+			host.mu.Lock()
+			host.logfile = file
+			host.mu.Unlock()
+			backendStart := time.Now()
+			backend, err = NewBackend(*mode, *writes, root)
+			if err != nil {
+				host.record("startup-failed", map[string]any{"error": err.Error()})
+				return nil, err
+			}
+			if backend.native != nil {
+				timing.configMs += backend.native.startupTiming.configMs
+				timing.hardwareInitMs = backend.native.startupTiming.hardwareInitMs
+				timing.audioDesktopMs = backend.native.startupTiming.audioDesktopMs
+				backend.native.SetTrace(host.record)
+				backend.native.notify = func(message string) {
+					application.InvokeAsync(func() {
+						noticeErr := showTrayWarning(message)
+						host.record("tray-notice", map[string]any{"accepted": noticeErr == nil, "message": message, "error": errorText(noticeErr)})
+						if noticeErr != nil {
+							x, y := win32.CursorPosition()
+							backend.native.desktop.ShowFeedback(desktop.Feedback{Label: "应用音量", Value: "请先播放音频", HideProgress: true, X: x, Y: y})
+						}
+					})
 				}
+				backend.native.production = *production
+				if *production && !*panelOnly {
+					shortcutStart := time.Now()
+					backend.native.togglePanel = host.togglePanel
+					if err := backend.native.configureWindowShortcut(backend.native.settings.WindowShortcut); err != nil {
+						host.record("window-shortcut-error", map[string]any{"error": err.Error()})
+						backend.native.warning = "窗口快捷键启用失败：" + err.Error()
+						backend.native.publishSnapshot(time.Now()) // Not exposed to the dispatcher yet.
+					}
+					timing.windowShortcutMs = time.Since(shortcutStart).Milliseconds()
+				}
+			} else {
+				timing.configMs += time.Since(backendStart).Milliseconds()
 			}
-		}
-		host.dispatch = newDispatcher(backend.Request, host.record)
-		ipc, err = host.serveIPC()
-		if err != nil {
-			host.record("ipc-failed", map[string]any{"error": err.Error()})
-			host.app.Quit()
-			return
-		}
-		if backend.native != nil {
-			if *production {
+			launchOnStartup := backend.native != nil && backend.native.settings.LaunchOnStartup
+			// IPC can receive requests as soon as its listener starts. Don't let a
+			// startup-setting save acquire the backend mutex before Start returns.
+			dispatchReady := make(chan struct{})
+			dispatchOK := false
+			defer close(dispatchReady)
+			host.dispatch = newDispatcher(func(r Request) (any, error) {
+				<-dispatchReady
+				if !dispatchOK {
+					return nil, fmt.Errorf("核心初始化未完成")
+				}
+				return backend.Request(r)
+			}, host.record, backend.native != nil)
+			ipc, err = host.serveIPC()
+			if err != nil {
+				host.record("ipc-failed", map[string]any{"error": err.Error()})
+				return nil, err
+			}
+			if backend.native != nil {
+				backend.native.Start()
+			}
+			dispatchOK = true
+			host.record("started", map[string]any{
+				"pid": os.Getpid(), "mode": *mode, "dev": *dev,
+				"configMs": timing.configMs, "hardwareInitMs": timing.hardwareInitMs,
+				"audioDesktopMs": timing.audioDesktopMs, "windowShortcutMs": timing.windowShortcutMs,
+				"totalReadyMs": time.Since(startupStart).Milliseconds(),
+			})
+			if backend.native == nil || !*production {
+				return nil, nil
+			}
+			return func() {
+				checkStart := time.Now()
 				executable, startupErr := os.Executable()
 				if startupErr == nil {
-					startupErr = startup.Configure(executable, backend.native.settings.LaunchOnStartup)
+					startupErr = startup.Configure(executable, launchOnStartup)
 				}
+				fields := map[string]any{"startupCheckMs": time.Since(checkStart).Milliseconds()}
 				if startupErr != nil {
-					host.record("startup-registration-failed", map[string]any{"error": startupErr.Error()})
-					host.app.Quit()
+					fields["error"] = startupErr.Error()
+					host.record("startup-registration-failed", fields)
+					// Do not block on the UI thread, which drains this task on exit.
+					application.InvokeAsync(host.app.Quit)
 					return
 				}
-			}
-			backend.native.Start()
+				host.record("startup-registration-checked", fields)
+			}, nil
+		})
+		if initErr != nil {
+			host.app.Quit()
+			return
 		}
-		host.record("started", map[string]any{"pid": os.Getpid(), "mode": *mode, "dev": *dev})
-		if !*background {
+		if ready && !*background && host.app.Context().Err() == nil {
 			host.open()
 		}
 	})
 	if err := host.app.Run(); err != nil {
 		log.Print(err)
 	}
+	startupCheck.stop()
 	host.mu.Lock()
 	if host.logfile != nil {
 		_ = host.logfile.Close()
@@ -367,6 +462,7 @@ func (h *Host) togglePanel() {
 }
 
 func (h *Host) open() {
+	requestedAt := time.Now()
 	application.InvokeSync(func() {
 		if h.creatingPanel {
 			h.cancelPanelCreation = false
@@ -382,7 +478,7 @@ func (h *Host) open() {
 			}
 			return
 		}
-		h.opened = time.Now()
+		h.opened = requestedAt
 		h.panelReady = false
 		h.shortcutClosePending = false
 		h.serial++
@@ -396,6 +492,7 @@ func (h *Host) open() {
 		h.creatingPanel = true
 		h.cancelPanelCreation = false
 		w := h.app.Window.NewWithOptions(application.WebviewWindowOptions{Name: fmt.Sprintf("panel-%d", serial), Title: title, Width: panelClientWide, Height: panelClientHigh, URL: url, Hidden: true, Frameless: true, DisableResize: false, DevToolsEnabled: h.dev || h.inspect, BackgroundColour: application.NewRGB(7, 21, 43), Windows: application.WindowsWindow{NonClientRegionSupport: true}})
+		windowCreatedMs := time.Since(requestedAt).Milliseconds()
 		h.creatingPanel = false
 		h.window = w
 		setFixedRatioWindow(uintptr(w.NativeWindow()))
@@ -410,9 +507,10 @@ func (h *Host) open() {
 			})
 		})
 		w.OnWindowEvent(events.Common.WindowRuntimeReady, func(*application.WindowEvent) {
+			readyMs := time.Since(requestedAt).Milliseconds()
 			application.InvokeAsync(func() {
 				if h.window == w {
-					h.record("runtime-ready", map[string]any{"serial": serial, "elapsedMs": time.Since(h.opened).Milliseconds()})
+					h.record("runtime-ready", map[string]any{"serial": serial, "elapsedMs": readyMs, "runtimeReadyMs": readyMs})
 				}
 			})
 		})
@@ -438,7 +536,7 @@ func (h *Host) open() {
 				w.Center()
 			})
 		})
-		h.record("window-created", map[string]any{"serial": serial})
+		h.record("window-created", map[string]any{"serial": serial, "windowCreatedMs": windowCreatedMs})
 		if h.cancelPanelCreation {
 			w.Close()
 			return
@@ -480,7 +578,8 @@ func (h *Host) revealPanel(w *application.WebviewWindow) {
 		w.Show()
 	}
 	w.Focus()
-	h.record("panel-shown", map[string]any{"serial": h.serial, "elapsedMs": time.Since(h.opened).Milliseconds(), "uiReady": h.panelReady, "visible": w.IsVisible()})
+	shownMs := time.Since(h.opened).Milliseconds()
+	h.record("panel-shown", map[string]any{"serial": h.serial, "elapsedMs": shownMs, "panelShownMs": shownMs, "uiReady": h.panelReady, "visible": w.IsVisible()})
 }
 
 func (h *Host) receive(w application.Window, message string, origin *application.OriginInfo) {
@@ -530,11 +629,13 @@ func (h *Host) receive(w application.Window, message string, origin *application
 		application.InvokeAsync(func() { w.Center() })
 		return
 	case "ui-ready":
+		readyAt := time.Now()
 		application.InvokeAsync(func() {
 			if h.window == w && !h.panelReady {
 				h.panelReady = true
 				h.revealPanel(h.window)
-				h.record("ui-ready", map[string]any{"serial": h.serial, "elapsedMs": time.Since(h.opened).Milliseconds()})
+				readyMs := readyAt.Sub(h.opened).Milliseconds()
+				h.record("ui-ready", map[string]any{"serial": h.serial, "elapsedMs": readyMs, "uiReadyMs": readyMs})
 			}
 		})
 		return
@@ -549,6 +650,10 @@ func (h *Host) receive(w application.Window, message string, origin *application
 		application.InvokeAsync(func() {
 			w.ExecJS("window.dispatchEvent(new CustomEvent('myscreen-reply',{detail:" + string(data) + "}))")
 		})
+	}
+	if h.dispatch == nil {
+		send(Reply{Id: msg.Id, Error: "控制核心尚未就绪"})
+		return
 	}
 	if err := h.dispatch.enqueue(msg.Request, msg.Id, send); err != nil {
 		send(Reply{Id: msg.Id, Error: err.Error()})

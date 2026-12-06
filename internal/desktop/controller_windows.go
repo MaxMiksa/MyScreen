@@ -4,7 +4,6 @@ package desktop
 
 import (
 	"errors"
-	"fmt"
 	"runtime"
 	"strings"
 	"sync"
@@ -40,9 +39,7 @@ type Controller struct {
 	generation      atomic.Uint64
 	pending         atomic.Int32
 	jobs            chan command
-	osdJobs         chan command
-	osdDone         chan struct{}
-	osdStarted      bool // Protected by submit; the shell must not block the hook loop.
+	osd             osdQueue
 	raw             chan rawInput
 	gestures        chan delivery
 	done, delivered chan struct{}
@@ -60,6 +57,8 @@ type Controller struct {
 	accumulator                  accumulator
 	epoch, accumulatorEpoch      uint64
 	masks                        map[string]uintptr
+	lastMasks                    []Mask
+	scopeTimerActive             bool
 	feedback                     Feedback
 	feedbackScale                float64
 	feedbackVisible              bool
@@ -71,7 +70,6 @@ type Controller struct {
 func New(onGesture func(Gesture)) (*Controller, error) {
 	c := &Controller{
 		jobs: make(chan command, 64), raw: make(chan rawInput, 128), gestures: make(chan delivery, 128),
-		osdJobs: make(chan command, 16), osdDone: make(chan struct{}),
 		done: make(chan struct{}), delivered: make(chan struct{}), errors: make(chan error, 16),
 		onGesture: onGesture, masks: make(map[string]uintptr), options: Options{Modifier: "alt"},
 	}
@@ -79,6 +77,7 @@ func New(onGesture func(Gesture)) (*Controller, error) {
 	go c.run(ready)
 	if err := <-ready; err != nil {
 		<-c.done
+		close(c.errors)
 		return nil, err
 	}
 	go c.deliver()
@@ -102,7 +101,6 @@ func (c *Controller) run(ready chan<- error) {
 	defer runtime.UnlockOSThread()
 	defer close(c.done)
 	defer close(c.gestures)
-	defer close(c.errors)
 	// Thread-local per-monitor-v2 awareness keeps coordinates physical without
 	// changing the host's process-wide DPI mode.
 	previous, _, err := setDPIContext.Call(^uintptr(3)) // -4 = PER_MONITOR_AWARE_V2.
@@ -394,9 +392,6 @@ func (c *Controller) Close() error {
 		c.submit.Lock()
 		c.closing.Store(true)
 		c.generation.Add(1)
-		if c.osdStarted {
-			close(c.osdJobs)
-		}
 		var signalErr error
 		select {
 		case <-c.done:
@@ -404,11 +399,10 @@ func (c *Controller) Close() error {
 			signalErr = windows.SetEvent(c.wake)
 		}
 		c.submit.Unlock()
+		c.osd.close()
 		<-c.done
 		<-c.delivered
-		if c.osdStarted {
-			<-c.osdDone
-		}
+		close(c.errors) // The native loop and the OSD worker can both report.
 		c.closeErr = errors.Join(c.closeErr, signalErr)
 	})
 	return c.closeErr
@@ -419,9 +413,8 @@ func (c *Controller) cleanup() error {
 	result = errors.Join(result, c.removeHook(), c.keyboard.remove())
 	c.hideFeedback()
 	killTimer.Call(c.window, scopeTimer)
-	for _, h := range c.masks {
-		result = errors.Join(result, c.destroy(h))
-	}
+	c.scopeTimerActive = false
+	result = errors.Join(result, c.clearMasks())
 	if c.feedbackWindow != 0 {
 		result = errors.Join(result, c.destroy(c.feedbackWindow))
 		c.feedbackWindow = 0
@@ -449,18 +442,23 @@ func (c *Controller) destroy(hwnd uintptr) error {
 
 func (c *Controller) updateScopeTimer() error {
 	if c.hook == 0 && len(c.masks) == 0 && !c.feedbackVisible {
-		killTimer.Call(c.window, scopeTimer)
+		c.stopScopeIfIdle()
+		return nil
+	}
+	if c.scopeTimerActive {
 		return nil
 	}
 	r, _, err := setTimer.Call(c.window, scopeTimer, 1000, 0)
 	if r == 0 {
 		return winError("SetTimer(scope)", err)
 	}
+	c.scopeTimerActive = true
 	return nil
 }
 func (c *Controller) stopScopeIfIdle() {
-	if c.hook == 0 && len(c.masks) == 0 && !c.feedbackVisible {
+	if c.scopeTimerActive && c.hook == 0 && len(c.masks) == 0 && !c.feedbackVisible {
 		killTimer.Call(c.window, scopeTimer)
+		c.scopeTimerActive = false
 	}
 }
 func (c *Controller) checkScope() {
@@ -470,8 +468,11 @@ func (c *Controller) checkScope() {
 		c.accumulator.reset()
 		c.epoch++
 		c.hideFeedback()
+		c.lastMasks = nil
 		for _, h := range c.masks {
-			showWindow.Call(h, 0)
+			if c.validMaskWindow(h) {
+				showWindow.Call(h, 0)
+			}
 		}
 		return
 	}
@@ -512,11 +513,5 @@ func (c *Controller) acceptDisplays(displays []Display) {
 	c.displays = displays
 	c.hideFeedback()
 	// Never let an old rectangle obscure a newly assigned primary display.
-	for name, h := range c.masks {
-		if err := c.destroy(h); err != nil {
-			c.report(fmt.Errorf("remove stale mask %s: %w", name, err))
-		} else {
-			delete(c.masks, name)
-		}
-	}
+	c.report(c.clearMasks())
 }

@@ -1,12 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
 	"os"
 	"path/filepath"
+	"strconv"
 	"time"
 
 	"myscreen/internal/audio"
@@ -21,11 +23,14 @@ func NewNativeBackend(writes bool, roots ...string) (*NativeBackend, error) {
 	if len(roots) > 0 {
 		root = roots[0]
 	}
+	configStart := time.Now()
 	store := domain.NewStore(filepath.Join(root, "native-settings.json"))
 	settings, err := store.Load()
 	if err != nil {
 		return nil, err
 	}
+	configMs := time.Since(configStart).Milliseconds()
+	hardwareStart := time.Now()
 	n, err := newHardwareBackend(writes)
 	if err != nil {
 		return nil, err
@@ -48,6 +53,11 @@ func NewNativeBackend(writes bool, roots ...string) (*NativeBackend, error) {
 			n.closeHardware()
 			return nil, err
 		}
+	}
+	n.startupTiming.configMs = configMs
+	n.startupTiming.hardwareInitMs = time.Since(hardwareStart).Milliseconds()
+	if writes {
+		audioDesktopStart := time.Now()
 		n.audio, err = audio.New()
 		if err != nil {
 			n.closeHardware()
@@ -70,13 +80,15 @@ func NewNativeBackend(writes bool, roots ...string) (*NativeBackend, error) {
 			n.closeHardware()
 			return nil, err
 		}
+		n.startupTiming.audioDesktopMs = time.Since(audioDesktopStart).Milliseconds()
 	}
 	if len(n.settings.Scenes) == 0 {
 		states := n.snapshotStates()
 		n.settings.Scenes = domain.DefaultScenes(n.settings, states, [4]string{"default-morning", "default-midday", "default-dusk", "default-night"})
 	}
-	n.lastTopology, _ = win32.DisplaySignature()
-	n.lastTopologyAt = time.Now()
+	n.lastTopology = n.worker.TopologySignature()
+	n.deadlines.topology = time.Now().Add(2 * time.Second)
+	n.publishSnapshot(time.Now())
 	return n, nil
 }
 func (n *NativeBackend) SetTrace(trace func(string, map[string]any)) {
@@ -88,16 +100,54 @@ func (n *NativeBackend) SetTrace(trace func(string, map[string]any)) {
 func (n *NativeBackend) Start() {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if n.stop != nil || !n.writes {
+	if n.stop != nil || n.closing || n.closed || (!n.writes && n.settings.SolarLocation == nil) {
 		return
 	}
 	n.stop = make(chan struct{})
 	n.done = make(chan struct{})
-	go n.run()
+	if !n.writes {
+		go n.runReadOnlySolar()
+		return
+	}
+	n.wakeTimer = make(chan struct{}, 1)
+	now := time.Now()
+	if n.deadlines.plan.IsZero() {
+		n.deadlines.plan = now.Add(time.Second)
+	}
+	if n.deadlines.color.IsZero() {
+		n.deadlines.color = now.Add(3 * time.Second)
+	}
+	go n.run(n.deadlines.delay(now, n.focusActive()))
 }
-func (n *NativeBackend) run() {
+
+// Read-only profiles never access hardware after initialization. Keep their
+// solar day current without making snapshot readers compute it under a lock.
+func (n *NativeBackend) runReadOnlySolar() {
 	defer close(n.done)
-	timer := time.NewTimer(time.Second)
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+	last := ""
+	for {
+		select {
+		case <-n.stop:
+			return
+		case now := <-ticker.C:
+			day := now.Format("2006-01-02 -0700")
+			if day != last {
+				last = day
+				n.mu.Lock()
+				if !n.closing {
+					n.publishSnapshot(now)
+				}
+				n.mu.Unlock()
+			}
+		}
+	}
+}
+
+func (n *NativeBackend) run(firstTick time.Duration) {
+	defer close(n.done)
+	timer := time.NewTimer(firstTick)
 	defer timer.Stop()
 	var pending *desktop.Gesture
 	process := func(g desktop.Gesture) {
@@ -121,6 +171,7 @@ func (n *NativeBackend) run() {
 		n.mu.Lock()
 		if !n.closed && !n.closing {
 			n.gesture(g)
+			n.publishSnapshot(time.Now())
 		}
 		n.mu.Unlock()
 	}
@@ -144,21 +195,23 @@ func (n *NativeBackend) run() {
 		case err := <-n.desktop.Errors():
 			if err != nil {
 				n.mu.Lock()
-				n.warning = err.Error()
+				if !n.closing && !n.closed {
+					n.warning = err.Error()
+					n.publishSnapshot(time.Now())
+				}
 				n.mu.Unlock()
 			}
+		case <-n.wakeTimer:
+			n.mu.Lock()
+			timer.Reset(n.deadlines.delay(time.Now(), n.focusActive()))
+			n.mu.Unlock()
 		case <-timer.C:
 			n.mu.Lock()
 			if !n.closed && !n.closing {
-				n.worker.TraceID = fmt.Sprintf("timer-%d", time.Now().UnixNano())
-				if err := n.tick(); err != nil {
-					n.warning = err.Error()
-				}
+				now := time.Now()
+				_ = n.tick(now, false)
 			}
-			interval := time.Second
-			if n.settings.FocusEnabled && !n.paused {
-				interval = 50 * time.Millisecond
-			}
+			interval := n.deadlines.delay(time.Now(), n.focusActive())
 			n.mu.Unlock()
 			timer.Reset(interval)
 		}
@@ -228,6 +281,10 @@ func (n *NativeBackend) saveSettings(next domain.Settings) error {
 	}
 	var startupBefore *startup.State
 	if n.production && next.LaunchOnStartup != n.settings.LaunchOnStartup {
+		// Do not interleave this transaction (including a rollback) with the
+		// initial check. Other settings and hardware operations don't need it.
+		startupRegistrationMu.Lock()
+		defer startupRegistrationMu.Unlock()
 		state, err := startup.Snapshot()
 		if err != nil {
 			return errors.Join(err, rollbackInput())
@@ -294,12 +351,81 @@ func (n *NativeBackend) setTemperature(id string, value *int) error {
 	n.holdManual()
 	return nil
 }
+
+const coreScanInterval = 30 * time.Second
+
+var errHardwareScope = errors.New("失去物理控制台独占控制，拒绝写入")
+
+type coreScanCache struct {
+	next     time.Time
+	conflict bool
+}
+
+// Called only under the backend lock, or before the backend is exposed.
+func (c *coreScanCache) refresh(now time.Time, force bool, scan func() bool) bool {
+	if force || !now.Before(c.next) {
+		c.conflict = scan()
+		c.next = now.Add(coreScanInterval)
+	}
+	return c.conflict
+}
+
+type maintenanceDeadlines struct {
+	plan, topology, color time.Time
+}
+
+func (d *maintenanceDeadlines) due(now time.Time, explicit, resume bool) (plan, topology, color bool) {
+	return takeDeadline(&d.plan, now, time.Second, explicit),
+		takeDeadline(&d.topology, now, 2*time.Second, resume),
+		takeDeadline(&d.color, now, 3*time.Second, false)
+}
+
+func takeDeadline(next *time.Time, now time.Time, interval time.Duration, force bool) bool {
+	if !force && now.Before(*next) {
+		return false
+	}
+	*next = now.Add(interval)
+	return true
+}
+
+func (d maintenanceDeadlines) delay(now time.Time, focus bool) time.Duration {
+	delay := time.Second
+	if focus {
+		delay = 50 * time.Millisecond
+	}
+	for _, at := range [...]time.Time{d.plan, d.topology, d.color} {
+		delay = min(delay, at.Sub(now))
+	}
+	return max(delay, 0)
+}
+
 func (n *NativeBackend) apply(forceColor bool) error {
 	if !n.writes {
 		return nil
 	}
-	if !win32.Console() || win32.ExistingCore() {
-		return errors.New("失去物理控制台独占控制，拒绝写入")
+	if !win32.Console() || n.core.refresh(time.Now(), false, win32.ExistingCore) {
+		return errHardwareScope
+	}
+	requestedKelvin := func(target domain.DisplayTarget) int {
+		if target.Kelvin == nil {
+			return 6500
+		}
+		return *domain.QuantizeKelvin(target.Kelvin)
+	}
+	var colors *win32.ColorTransaction
+	warmWrites := 0
+	for _, d := range n.worker.Displays {
+		if target, ok := n.targets[d.Id]; ok && !d.ColorConflict() {
+			requested := requestedKelvin(target)
+			active, _ := d.Kelvin().(int)
+			if requested < 6500 && (forceColor || active != requested) {
+				warmWrites++
+				if warmWrites == 2 {
+					colors = &win32.ColorTransaction{}
+					break
+				}
+			}
+		}
 	}
 	var failures []error
 	for _, d := range n.worker.Displays {
@@ -309,10 +435,7 @@ func (n *NativeBackend) apply(forceColor bool) error {
 		}
 		var failure error
 		activeKelvin, _ := d.Kelvin().(int)
-		requested := 6500
-		if target.Kelvin != nil {
-			requested = *domain.QuantizeKelvin(target.Kelvin)
-		}
+		requested := requestedKelvin(target)
 		// Withdraw excess backlight before moving toward cooler/original colors.
 		if activeKelvin != 0 && requested > activeKelvin {
 			resolved := domain.ResolveBrightnessTargets(n.settings, domain.CompensationScope{Id: d.Id, IsInternal: d.ColorMode.Internal, IsPrimary: d.Primary, IdentityConfirmed: true, SupportsColor: d.ColorMode.SDR && d.ColorError == "", ColorActive: requested < 6500}, target.Brightness, target.Kelvin)
@@ -328,7 +451,11 @@ func (n *NativeBackend) apply(forceColor bool) error {
 			if d.ColorConflict() {
 				failure = errors.New("外部颜色已变化，重新检测后再调色")
 			} else if forceColor || activeKelvin != requested {
-				failure = n.worker.Temperature(d.Id, requested)
+				var normal *int
+				if activeKelvin != 0 && d.Method != "none" && n.backlights[d.Id] > target.Brightness {
+					normal = &target.Brightness
+				}
+				failure = n.worker.ApplyTemperature(d.Id, requested, colors, normal)
 			}
 		} else if activeKelvin != 0 {
 			failure = n.worker.Temperature(d.Id, 6500)
@@ -351,16 +478,34 @@ func (n *NativeBackend) apply(forceColor bool) error {
 	}
 	return errors.Join(failures...)
 }
-func (n *NativeBackend) rescan() error {
+func (n *NativeBackend) rescan(now time.Time, explicit bool) error {
+	if !win32.Console() || n.core.refresh(now, explicit, win32.ExistingCore) {
+		return errHardwareScope
+	}
 	if n.desktop != nil {
 		if err := n.desktop.Configure(desktop.Options{Modifier: n.settings.EdgeWheelModifier}); err != nil {
 			return err
 		}
-		n.desktop.SetMasks(nil)
+		if err := n.desktop.SetMasks(nil); err != nil {
+			n.focusMasksDirty = true
+			return errors.Join(err, n.configureDesktop())
+		}
+		n.focusMasksDirty = false
 	}
-	err := n.worker.Rescan()
+	// Do not restore a warm ramp while its excess backlight is still active.
+	var normal map[string]int
+	for _, d := range n.worker.Displays {
+		if target, ok := n.targets[d.Id]; ok && target.Brightness >= 0 && (d.Kelvin() != nil || d.ColorConflict()) &&
+			n.backlights[d.Id] > target.Brightness && d.Brightness > target.Brightness {
+			if normal == nil {
+				normal = make(map[string]int)
+			}
+			normal[d.Id] = target.Brightness
+		}
+	}
+	err := n.worker.RescanWithNormalBacklights(normal)
 	if err != nil {
-		return err
+		return errors.Join(err, n.configureDesktop())
 	}
 	for _, d := range n.worker.Displays {
 		if _, ok := n.original[d.Id]; !ok {
@@ -371,31 +516,90 @@ func (n *NativeBackend) rescan() error {
 		}
 	}
 	n.focus = map[string]domain.FocusState{}
-	n.lastTopology, _ = win32.DisplaySignature()
-	return errors.Join(err, n.configureDesktop(), n.apply(true))
+	n.lastDesktopAt = time.Time{}
+	n.nextDesktopProbe = time.Time{}
+	n.lastTopology = n.worker.TopologySignature()
+	n.deadlines.topology = now.Add(2 * time.Second)
+	n.deadlines.color = now.Add(3 * time.Second)
+	return errors.Join(n.configureDesktop(), n.apply(true))
 }
-func (n *NativeBackend) tick() error {
-	now := time.Now()
+func (n *NativeBackend) tick(now time.Time, explicit bool) (err error) {
 	resume := !n.lastTick.IsZero() && now.Sub(n.lastTick) > 5*time.Second
 	n.lastTick = now
-	if !win32.Console() {
-		if n.desktop != nil {
-			n.desktop.Configure(desktop.Options{Modifier: n.settings.EdgeWheelModifier})
-			n.desktop.SetMasks(nil)
+	planDue, topologyDue, colorDue := n.deadlines.due(now, explicit, resume)
+	beforeFocus := n.focusSnapshotStatus()
+	maintenance := planDue || topologyDue || colorDue
+	defer func() {
+		if explicit {
+			return // The command publishes once after setting its final warning.
 		}
-		return errors.New("不在物理控制台，已撤销输入和遮罩")
+		if err != nil && err != errHardwareScope {
+			if warning := err.Error(); n.warning != warning {
+				n.warning = warning
+				maintenance = true
+			}
+		}
+		if maintenance || beforeFocus != n.focusSnapshotStatus() {
+			n.publishSnapshot(now)
+		}
+	}()
+
+	if !win32.Console() {
+		if !n.outsideConsole || planDue {
+			var err error
+			if n.desktop != nil {
+				// Scope transitions always revoke masks, even if our local intent is empty.
+				n.focusMasksDirty = true
+				err = errors.Join(n.desktop.Configure(desktop.Options{Modifier: n.settings.EdgeWheelModifier}), n.submitFocusMasks(nil))
+			}
+			n.outsideConsole = true
+			clear(n.focus)
+			n.lastDesktopAt = time.Time{}
+			n.lastComputerUse = time.Time{}
+			if err != nil {
+				return err
+			}
+		}
+		return errHardwareScope
 	}
-	if resume || now.Sub(n.lastTopologyAt) >= 2*time.Second {
-		n.lastTopologyAt = now
+	if maintenance && !explicit && n.trace != nil {
+		n.worker.TraceID = "timer-" + strconv.FormatInt(now.UnixNano(), 10)
+	}
+	if topologyDue {
 		signature, err := win32.DisplaySignature()
 		if err != nil {
 			return err
 		}
-		if resume || signature != n.lastTopology {
-			if err = n.rescan(); err != nil {
+		if n.outsideConsole || resume || signature != n.lastTopology {
+			if err = n.rescan(now, false); err != nil {
 				return err
 			}
+			n.outsideConsole = false
+			colorDue = false // Rescan already checked color.
 		}
+	}
+	if planDue {
+		if err := n.evaluatePlan(now); err != nil {
+			return err
+		}
+	}
+	focusErr := n.tickFocus(now)
+	if !planDue && !colorDue {
+		return focusErr
+	}
+	hardwareErr := n.apply(colorDue)
+	if focusErr == nil {
+		return hardwareErr
+	}
+	if hardwareErr == errHardwareScope {
+		return focusErr // Scope is reported separately in the snapshot.
+	}
+	return errors.Join(focusErr, hardwareErr)
+}
+
+func (n *NativeBackend) evaluatePlan(now time.Time) error {
+	if !n.settings.ScheduleEnabled {
+		return nil
 	}
 	plan, err := domain.EvaluateSchedule(n.settings, n.schedule, now, n.available(), n.targets)
 	if err != nil {
@@ -414,12 +618,9 @@ func (n *NativeBackend) tick() error {
 	if plan.Plan != nil && !plan.Held {
 		n.source = "时间计划 · " + plan.Plan.Scene.Name
 	}
-	check := now.Sub(n.lastColorCheck) >= 3*time.Second
-	if check {
-		n.lastColorCheck = now
-	}
-	return errors.Join(n.tickFocus(time.Now()), n.apply(check))
+	return nil
 }
+
 func (n *NativeBackend) snapshotStates() []domain.DisplayState {
 	states := []domain.DisplayState{}
 	for _, d := range n.worker.Displays {
@@ -437,30 +638,61 @@ func (n *NativeBackend) snapshotStates() []domain.DisplayState {
 	}
 	return states
 }
-func (n *NativeBackend) snapshot() (map[string]any, error) {
+
+// Encoded once before publication; neither the publisher nor any responder
+// mutates these buffers after Store. Readers never access mutable backend state.
+type publishedSnapshot struct {
+	version         uint64
+	payloadSize     int
+	full, unchanged json.RawMessage
+}
+
+func (n *NativeBackend) publishSnapshot(now time.Time) {
 	var warning *string
 	if text := n.currentWarning(); text != "" {
-		copy := text
-		warning = &copy
+		warning = &text
 	}
 	if !n.writes {
-		copy := "Go 原生只读 · 未启用硬件写入"
-		warning = &copy
+		text := "Go 原生只读 · 未启用硬件写入"
+		warning = &text
 	}
 	language := "zh-CN"
 	data, err := json.Marshal(domain.Snapshot{
 		Displays: n.snapshotStates(), Settings: n.settings, FocusPaused: n.paused,
 		FocusPausedByComputerUse: n.settings.FocusEnabled && !n.paused && !n.lastComputerUse.IsZero(),
-		Source:                   n.source, Warning: warning, SystemLanguage: &language, SolarTimes: n.schedule.Solar.Today(n.settings.SolarLocation, time.Now()),
+		Source:                   n.source, Warning: warning, SystemLanguage: &language,
+		SolarTimes: n.schedule.Solar.Today(n.settings.SolarLocation, now),
 	})
 	if err != nil {
-		return nil, err
+		return // Typed, validated settings cannot contain unsupported JSON values.
 	}
-	var result map[string]any
-	err = json.Unmarshal(data, &result)
-	return result, err
+	size := len(data) - 1 // Replace the closing brace with the version field.
+	if previous := n.published.Load(); previous != nil && bytes.Equal(previous.full[:previous.payloadSize], data[:size]) {
+		return
+	}
+	n.stateVersion++
+	full := strconv.AppendUint(append(data[:size], `,"stateVersion":`...), n.stateVersion, 10)
+	delta := strconv.AppendUint([]byte(`{"unchanged":true,"stateVersion":`), n.stateVersion, 10)
+	n.published.Store(&publishedSnapshot{
+		version: n.stateVersion, payloadSize: size, full: append(full, '}'), unchanged: append(delta, '}'),
+	})
 }
-func (n *NativeBackend) Request(r Request) (map[string]any, error) {
+
+func (n *NativeBackend) readSnapshot(since *uint64) (json.RawMessage, error) {
+	snapshot := n.published.Load()
+	if snapshot == nil {
+		return nil, errors.New("控制核心尚未就绪或正在退出")
+	}
+	if since != nil && *since == snapshot.version {
+		return snapshot.unchanged, nil
+	}
+	return snapshot.full, nil
+}
+
+func (n *NativeBackend) Request(r Request) (result json.RawMessage, err error) {
+	if r.Action == "snapshot" {
+		return n.readSnapshot(r.SinceVersion)
+	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	if n.closed || n.closing {
@@ -468,12 +700,23 @@ func (n *NativeBackend) Request(r Request) (map[string]any, error) {
 	}
 	n.worker.TraceID = r.TraceID
 	revisionBefore := n.settings.Revision
-	if r.Action != "snapshot" && !n.writes {
+	if !n.writes {
 		return nil, errors.New("Go 原生只读，拒绝控制操作")
 	}
-	var err error
+	focusBefore := n.focusActive()
+	defer func() {
+		n.publishSnapshot(time.Now())
+		if focusBefore != n.focusActive() && n.wakeTimer != nil {
+			select {
+			case n.wakeTimer <- struct{}{}:
+			default:
+			}
+		}
+		if err == nil {
+			result, err = n.readSnapshot(nil)
+		}
+	}()
 	switch r.Action {
-	case "snapshot":
 	case "brightness":
 		if r.Value == nil || *r.Value < 0 || *r.Value > 100 {
 			return nil, errors.New("无效亮度")
@@ -492,7 +735,6 @@ func (n *NativeBackend) Request(r Request) (map[string]any, error) {
 	case "resume-plan":
 		n.schedule = domain.ResumePlan()
 		n.source = "手动调节"
-		err = n.tick()
 	case "link":
 		var next domain.Settings
 		var targets map[string]domain.DisplayTarget
@@ -529,7 +771,7 @@ func (n *NativeBackend) Request(r Request) (map[string]any, error) {
 			err = errors.New("场景不存在")
 		}
 	case "rescan":
-		err = n.rescan()
+		err = n.rescan(time.Now(), true)
 	case "save":
 		if r.Settings == nil {
 			return nil, errors.New("缺少设置")
@@ -554,28 +796,21 @@ func (n *NativeBackend) Request(r Request) (map[string]any, error) {
 	default:
 		err = fmt.Errorf("不支持的操作：%s", r.Action)
 	}
-	if err != nil {
-		return nil, err
-	}
-	if r.Action != "snapshot" {
-		if err = n.apply(false); err != nil {
-			if n.settings.Revision != revisionBefore {
-				n.warning = "设置已保存；应用失败：" + err.Error()
-				return n.snapshot()
-			}
-			return nil, err
-		}
-		if n.desktop != nil && (r.Action == "pause" || r.Action == "save" || r.Action == "scene") {
-			if err = n.tick(); err != nil {
-				if n.settings.Revision != revisionBefore {
-					n.warning = "设置已保存；应用失败：" + err.Error()
-					return n.snapshot()
-				}
-				return nil, err
-			}
+	if err == nil {
+		switch r.Action {
+		case "rescan":
+			// Rescan already applies targets.
+		case "resume-plan", "pause", "save", "scene":
+			err = n.tick(time.Now(), true)
+		default:
+			err = n.apply(false)
 		}
 	}
-	return n.snapshot()
+	if err != nil && n.settings.Revision != revisionBefore {
+		n.warning = "设置已保存；应用失败：" + err.Error()
+		err = nil
+	}
+	return nil, err
 }
 func equalCalibration(a, b domain.Settings) bool {
 	x, _ := json.Marshal(a.BrightnessLinkCalibration)
@@ -636,10 +871,7 @@ func (n *NativeBackend) gesture(g desktop.Gesture) {
 	} else if n.audio != nil {
 		var state audio.State
 		if g.Enhanced {
-			state, err = n.audio.ApplicationVolume(g.Foreground)
-			if err == nil {
-				state, err = n.audio.SetApplicationVolume(g.Foreground, max(0, min(100, state.Percent+float64(g.Steps*2))))
-			}
+			state, err = n.audio.StepApplicationVolume(g.Foreground, float64(g.Steps)*2)
 			// Discovery usually takes a few milliseconds. Show its final result
 			// once: repeatedly opening a pending bar then hiding it on NoTarget
 			// creates a flashing zero-looking indicator while the panel is closed.
@@ -659,10 +891,7 @@ func (n *NativeBackend) gesture(g desktop.Gesture) {
 			}
 		}
 		if !g.Enhanced {
-			state, err = n.audio.SystemVolume()
-			if err == nil {
-				_, err = n.audio.SetSystemVolume(max(0, min(100, state.Percent+float64(g.Steps*2))))
-			}
+			_, err = n.audio.StepSystemVolume(float64(g.Steps) * 2)
 			if err == nil {
 				err = n.desktop.NativeOSD(false)
 			}
@@ -691,6 +920,7 @@ func (n *NativeBackend) Close() error {
 	n.closeOnce.Do(func() {
 		n.mu.Lock()
 		n.closing = true
+		n.published.Store(nil)
 		if n.stop != nil {
 			close(n.stop)
 		}

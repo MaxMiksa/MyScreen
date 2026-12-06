@@ -13,10 +13,57 @@ import { SettingsMorph, SettingsShell } from '@/components/settings-morph'
 export type Send = (command: Request) => Promise<Snapshot | null>
 const SettingsEditor = lazy(() => import('@/components/settings-editor').then(module => ({ default: module.SettingsEditor })))
 
+// oxlint-disable-next-line react/only-export-components -- Exported for the queue unit tests.
+export function createControlQueue<T>() {
+  type Run = (command: Request) => Promise<T>
+  type Entry = { command: Request; run: Run; result: Promise<T>; resolve: (value: T) => void; reject: (reason: unknown) => void }
+  const pending: Entry[] = []
+  let running = false
+  const isSlider = (c: Request) => c.Action === 'brightness' || c.Action === 'temperature'
+  async function drain() {
+    let entry
+    while ((entry = pending.shift())) {
+      try { entry.resolve(await entry.run(entry.command)) }
+      catch (error) { entry.reject(error) }
+    }
+    running = false
+  }
+  function enqueue(command: Request, run: (command: Request) => Promise<T>): Promise<T> {
+    if (isSlider(command)) {
+      for (let i = pending.length - 1; i >= 0; i--) {
+        const entry = pending[i]
+        const previous = entry.command
+        if (!isSlider(previous)) break
+        if (previous.Action !== command.Action) continue
+        if ((previous.Id ?? '') === (command.Id ?? '')) {
+          entry.command = command
+          entry.run = run
+          pending.splice(i, 1)
+          pending.push(entry)
+          return entry.result
+        }
+        // Linked brightness may depend on another screen's previous target;
+        // a global temperature change overlaps all per-screen temperature slots.
+        if (command.Action === 'brightness' || !command.Id || !previous.Id) break
+      }
+    }
+    const entry = { command, run } as Entry
+    entry.result = new Promise((resolve, reject) => { Object.assign(entry, { resolve, reject }) })
+    pending.push(entry)
+    if (!running) {
+      running = true
+      queueMicrotask(() => void drain())
+    }
+    return entry.result
+  }
+  return { enqueue, isBusy: () => running }
+}
+
 export default function App() {
   const { t, message, setLanguage, setSystemLanguage } = useI18n()
   const initialized = useRef(false)
   const connectionFailed = useRef(false)
+  const stateVersion = useRef<number | undefined>(undefined)
   const demo = !isDesktop && new URLSearchParams(location.search).get('preview') === '1'
   const [snapshot, setSnapshot] = useState<Snapshot | null>(() => demo ? structuredClone(preview) : null)
   const [error, setError] = useState('')
@@ -50,8 +97,8 @@ export default function App() {
     return () => document.removeEventListener('pointerdown', onPointerDown, true)
   }, [settingsOpen, weatherOpen])
   const editor = useRef<SettingsEditorHandle>(null)
-  const queue = useRef(Promise.resolve())
-  const busy = useRef(0)
+  const [queue] = useState(() => createControlQueue<Snapshot | null>())
+  const burstFailed = useRef(false)
   const send = useCallback<Send>((command) => {
     if (demo) {
       return new Promise<Snapshot | null>(resolve => setSnapshot(current => {
@@ -64,10 +111,12 @@ export default function App() {
         return next
       }))
     }
-    busy.current++
-    const task = queue.current.then(async () => {
+    if (!queue.isBusy() && command.Action !== 'snapshot') burstFailed.current = false
+    return queue.enqueue(command, async command => {
       try {
         const next = await request(command)
+        if ('unchanged' in next) return null
+        stateVersion.current = next.stateVersion
         setSnapshot(previous => previous ? shareTree(previous, next) : next)
         if (next.SystemLanguage) setSystemLanguage(next.SystemLanguage)
         if (!initialized.current) {
@@ -75,15 +124,22 @@ export default function App() {
         }
         const reconnecting = connectionFailed.current
         connectionFailed.current = false
-        setError(previous => command.Action !== 'snapshot' ? next.Error ?? '' : next.Error ?? (reconnecting ? '' : previous))
+        if (next.Error) {
+          burstFailed.current = true
+          setError(next.Error)
+        } else if (!burstFailed.current && (command.Action !== 'snapshot' || reconnecting)) {
+          setError('')
+        }
         return next.Error ? null : next
       }
-      catch (e) { connectionFailed.current = true; setError('连接失败：' + (e instanceof Error ? e.message : String(e))); return null }
-      finally { busy.current-- }
+      catch (e) {
+        connectionFailed.current = true
+        if (command.Action !== 'snapshot') burstFailed.current = true
+        setError('连接失败：' + (e instanceof Error ? e.message : String(e)))
+        return null
+      }
     })
-    queue.current = task.then(() => {})
-    return task
-  }, [demo, setLanguage, setSystemLanguage])
+  }, [demo, queue, setLanguage, setSystemLanguage])
   const sceneSend = useCallback<Send>(async command => {
     if (editor.current && !await editor.current.flush()) { setSettingsOpen(true); return null }
     return send(command)
@@ -92,9 +148,13 @@ export default function App() {
     if (demo || !isDesktop) return
     let disposed = false
     queueMicrotask(() => { if (!disposed) void send({ Action: 'snapshot' }) })
-    const timer = setInterval(() => { if (!document.hidden && !busy.current) void send({ Action: 'snapshot' }) }, 2000)
+    const timer = setInterval(() => {
+      if (!document.hidden && !queue.isBusy()) {
+        void send({ Action: 'snapshot', sinceVersion: connectionFailed.current ? undefined : stateVersion.current })
+      }
+    }, 2000)
     return () => { disposed = true; clearInterval(timer) }
-  }, [send, demo])
+  }, [send, demo, queue])
   useEffect(() => {
     let closing = false
     async function closeFromShortcut() {
