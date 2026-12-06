@@ -3,22 +3,21 @@
 </p>
 
 <p align="center">
-  <strong>MyScreen — 让你的屏幕跟上你的节奏。</strong>
-</p>
-
-<p align="center">
-  简体中文 · <a href="README.md">English</a>
+  <img alt="Platform" src="https://img.shields.io/badge/Windows-x64%20%E5%85%8D%E5%AE%89%E8%A3%85-0ea5e9" />
+  <img alt="Memory" src="https://img.shields.io/badge/%E5%B8%B8%E9%A9%BB%E5%86%85%E5%AD%98-~19%20MB-10b981" />
+  &nbsp;
+  <a href="README.md"><img alt="English" src="https://img.shields.io/badge/English-1f2937" /></a>
 </p>
 
 <div align="center">
 
+**MyScreen — 让你的屏幕跟上你的节奏。**  
+用 `Win + W` 呼出面板，或直接在屏幕边缘滚动鼠标调整亮度、色温、日照场景渐变与专注熄屏（后台常驻约 19 MB）。  
 **[下载 Windows x64 免安装版（ZIP）][download-zip]**
 
 </div>
 
-在 Windows 上，让每块屏幕都舒服一点。用 `Win + W` 呼出面板，也可以不打开它，直接在屏幕边缘滚动鼠标。
-
-**轻量后台：常驻进程约 19 MB。** 这是本机任务管理器的一次实测，实际占用因环境而异。关掉面板会释放界面，边缘滚轮、定时渐变和专注仍可继续工作。
+---
 
 <h2 align="center">产品演示</h2>
 

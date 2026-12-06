@@ -3,22 +3,21 @@
 </p>
 
 <p align="center">
-  <strong>MyScreen — Let your screens keep pace with you.</strong>
-</p>
-
-<p align="center">
-  English · <a href="README.zh-CN.md">简体中文</a>
+  <img alt="Platform" src="https://img.shields.io/badge/Windows-x64%20Portable-0ea5e9" />
+  <img alt="Memory" src="https://img.shields.io/badge/Tray%20Memory-~19%20MB-10b981" />
+  &nbsp;
+  <a href="README.zh-CN.md"><img alt="简体中文" src="https://img.shields.io/badge/%E7%AE%80%E4%BD%93%E4%B8%AD%E6%96%87-1f2937" /></a>
 </p>
 
 <div align="center">
 
+**MyScreen — Let your screens keep pace with you.**  
+Adjust your displays on Windows with `Win + W`, edge mouse-wheel gestures, scheduled color-temperature transitions, and Focus mode (~19 MB tray footprint).  
 **[Download for Windows x64 (portable ZIP)][download-zip]**
 
 </div>
 
-Adjust your displays on Windows. Press `Win + W` to open the panel, or use the mouse wheel at the edge of your screen without opening it.
-
-**Lightweight tray app: about 19 MB of memory.** This is from one Task Manager reading; actual usage varies. Closing the panel frees its interface while edge scrolling, scheduled transitions, and Focus keep working.
+---
 
 <h2 align="center">Product demo</h2>
 
