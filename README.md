@@ -1,10 +1,20 @@
-# MyScreen — Screen Controls for Windows
+<p align="center">
+  <img src="assets/banners/myscreen-hero.png" alt="MyScreen — Screen Controls for Windows" width="100%" />
+</p>
 
-English · [简体中文](README.zh-CN.md)
+<p align="center">
+  <strong>MyScreen — Let your screens keep pace with you.</strong>
+</p>
 
-**Let your screens keep pace with you.**
+<p align="center">
+  English · <a href="README.zh-CN.md">简体中文</a>
+</p>
+
+<div align="center">
 
 **[Download for Windows x64 (portable ZIP)][download-zip]**
+
+</div>
 
 Adjust your displays on Windows. Press `Win + W` to open the panel, or use the mouse wheel at the edge of your screen without opening it.
 

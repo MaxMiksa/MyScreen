@@ -1,10 +1,20 @@
-# MyScreen — Windows 屏幕控制
+<p align="center">
+  <img src="assets/banners/myscreen-hero.png" alt="MyScreen — Windows 屏幕控制" width="100%" />
+</p>
 
-简体中文 · [English](README.md)
+<p align="center">
+  <strong>MyScreen — 让你的屏幕跟上你的节奏。</strong>
+</p>
 
-**让你的屏幕跟上你的节奏。**
+<p align="center">
+  简体中文 · <a href="README.md">English</a>
+</p>
+
+<div align="center">
 
 **[下载 Windows x64 免安装版（ZIP）][download-zip]**
+
+</div>
 
 在 Windows 上，让每块屏幕都舒服一点。用 `Win + W` 呼出面板，也可以不打开它，直接在屏幕边缘滚动鼠标。
 
