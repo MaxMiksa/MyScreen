@@ -3,7 +3,82 @@ $ErrorActionPreference='Stop'
 . "$PSScriptRoot/NativeControl.ps1"
 $projectRoot=Split-Path $PSScriptRoot -Parent
 $evidence=Join-Path $projectRoot 'build/diagnostics'
+function Assert-EvidenceDirectory {
+    $path=[IO.Path]::GetFullPath($evidence)
+    if($path -ne [IO.Path]::GetFullPath((Join-Path $projectRoot 'build/diagnostics'))){throw "Unexpected diagnostics path: $path"}
+    # A junction anywhere above diagnostics could redirect evidence outside the project.
+    for($dir=[IO.DirectoryInfo]::new($path);$dir;$dir=$dir.Parent){
+        $item=Get-Item -LiteralPath $dir.FullName -Force -ErrorAction Ignore
+        if($item -and (-not $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint))){
+            throw "Refused linked or non-directory evidence path: $($dir.FullName)"
+        }
+    }
+}
+Assert-EvidenceDirectory
 New-Item -ItemType Directory -Path $evidence -Force | Out-Null
+function Write-DeploymentEvidence {
+    param([ValidateSet('before','update','retention')][string]$Kind,[string]$Json)
+    Assert-EvidenceDirectory
+    $path=Join-Path $evidence "$EvidencePrefix-$Kind.json"
+    $item=Get-Item -LiteralPath $path -Force -ErrorAction Ignore
+    if($item -and ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint))){throw "Refused linked or non-file evidence: $path"}
+    Set-Content -LiteralPath $path -Value $Json
+}
+function Sync-StartMenu {
+    $appData=[Environment]::GetFolderPath('ApplicationData')
+    if(-not $appData){throw 'ApplicationData is unavailable'}
+    $pinned=Join-Path $appData 'Microsoft/Internet Explorer/Quick Launch/User Pinned/StartMenu'
+    $programs=Join-Path $appData 'Microsoft/Windows/Start Menu/Programs'
+    New-Item -ItemType Directory -Path $pinned -Force | Out-Null
+    $shell=New-Object -ComObject WScript.Shell
+    foreach($directory in $pinned,$programs){
+        $path=Join-Path $directory 'MyScreen.lnk'
+        if($directory -eq $pinned -or (Test-Path -LiteralPath $path -PathType Leaf)){
+            $shortcut=$shell.CreateShortcut($path)
+            $shortcut.TargetPath=$Executable
+            $shortcut.Arguments=''
+            $shortcut.WorkingDirectory=Split-Path -LiteralPath $Executable
+            $shortcut.IconLocation="$Executable,0"
+            $shortcut.Save()
+        }
+    }
+    Add-Type -AssemblyName Microsoft.VisualBasic
+    foreach($directory in $pinned,$programs){
+        $legacyPin=Join-Path $directory 'MonitorsFocus.lnk'
+        if(Test-Path -LiteralPath $legacyPin -PathType Leaf){
+            [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($legacyPin,'OnlyErrorDialogs','SendToRecycleBin')
+        }
+    }
+    if(-not ('MyScreen.DeploymentShell' -as [type])){
+        Add-Type -Namespace MyScreen -Name DeploymentShell -MemberDefinition @'
+[System.Runtime.InteropServices.DllImport("shell32.dll")]
+public static extern void SHChangeNotify(uint eventId, uint flags, System.IntPtr item1, System.IntPtr item2);
+'@
+    }
+    [MyScreen.DeploymentShell]::SHChangeNotify(0x08000000,0x0000,[IntPtr]::Zero,[IntPtr]::Zero)
+}
+function Remove-OldDeploymentEvidence {
+    Assert-EvidenceDirectory
+    $directory=(Get-Item -LiteralPath $evidence -Force).FullName
+    # Only deployment triplets are eligible; leave unrelated logs and subdirectories alone.
+    $groups=Get-ChildItem -LiteralPath $directory -File -Force | ForEach-Object {
+        if($_.Name -match '^(?<Prefix>[a-z0-9-]+)-(?:before|update|retention)\.json$'){
+            [pscustomobject]@{Prefix=$Matches.Prefix;File=$_}
+        }
+    } | Group-Object Prefix | Sort-Object @{Expression={($_.Group.File.LastWriteTimeUtc | Measure-Object -Maximum).Maximum};Descending=$true},Name
+    $obsolete=@($groups | Select-Object -Skip 5 | ForEach-Object {$_.Group.File})
+    if(-not $obsolete.Count){return}
+    foreach($file in $obsolete){
+        $item=Get-Item -LiteralPath $file.FullName -Force
+        if($item.DirectoryName -ne $directory -or $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)){
+            throw "Refused out-of-scope or linked evidence: $($file.FullName)"
+        }
+    }
+    Add-Type -AssemblyName Microsoft.VisualBasic
+    foreach($file in $obsolete){
+        [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($file.FullName,'OnlyErrorDialogs','SendToRecycleBin')
+    }
+}
 $Executable=(Resolve-Path -LiteralPath $Executable).Path
 if([IO.Path]::GetFileName($Executable) -ne 'MyScreen.exe'){throw 'Use a product build'}
 $owners=@(Get-CimInstance Win32_Process -Filter "Name='MyScreen.exe' OR Name='MonitorsFocus.Go.exe'")
@@ -14,7 +89,7 @@ if($oldPath -eq $Executable -and -not $Restart){throw 'Use a new immutable packa
 $before=Send-Go -Legacy:$legacy
 if($before.Displays.Count -lt 1 -or @($before.Displays|Where-Object Error).Count){throw 'Hardware state needs attention'}
 $wasScheduled=$before.Settings.ScheduleEnabled -and ([string]$before.Source).StartsWith('时间计划')
-$before|ConvertTo-Json -Depth 40|Set-Content "$evidence/$EvidencePrefix-before.json"
+Write-DeploymentEvidence before ($before|ConvertTo-Json -Depth 40)
 $oldProcess=Get-Process -Id $owners[0].ProcessId
 $wasOpen=$oldProcess.MainWindowHandle -ne 0
 $newProcess=$null;$updated=$false;$exited=$false
@@ -52,7 +127,10 @@ try {
     if(-not $matches -or $now.FocusPaused -ne $before.FocusPaused -or $now.Error -or $now.Warning -or $startup -ne $expected -or $run.MonitorsFocus -or $run.'MonitorsFocus.ControlCenter'){throw 'Updated core final state mismatch'}
     if($wasOpen){$null=Send-Go @{Action='host-open'}}
     $updated=$true
-    @{At=(Get-Date).ToString('o');Updated=$true;Executable=$Executable;PreviousExecutable=$oldPath;Pid=$newProcess.Id;TargetsPreserved=($matches -and -not $wasScheduled);PlanResumed=[bool]$wasScheduled;FocusPreserved=$true;Startup=$startup;Error=$now.Error;Warning=$now.Warning}|ConvertTo-Json|Set-Content "$evidence/$EvidencePrefix-update.json"
+    $startMenuUpdated=$false
+    try{Sync-StartMenu;$startMenuUpdated=$true}
+    catch{Write-Warning "Start11 shortcut sync failed: $_" -WarningAction Continue}
+    Write-DeploymentEvidence update (@{At=(Get-Date).ToString('o');Updated=$true;StartMenuUpdated=$startMenuUpdated;Executable=$Executable;PreviousExecutable=$oldPath;Pid=$newProcess.Id;TargetsPreserved=($matches -and -not $wasScheduled);PlanResumed=[bool]$wasScheduled;FocusPreserved=$true;Startup=$startup;Error=$now.Error;Warning=$now.Warning}|ConvertTo-Json)
 }finally {
     if(-not $updated -and $exited){
         if($newProcess){$newProcess.Refresh();if(-not $newProcess.HasExited){$null=Send-Go @{Action='host-exit'};if(-not $newProcess.WaitForExit(20000)){throw 'Cannot drain new core; refused concurrent rollback'}}}
@@ -69,5 +147,10 @@ try {
     }
 }
 if($updated){
-    & "$PSScriptRoot/Remove-OldPackages.ps1" | ConvertTo-Json -Depth 4 | Set-Content "$evidence/$EvidencePrefix-retention.json"
+    try{
+        Write-DeploymentEvidence retention (& "$PSScriptRoot/Remove-OldPackages.ps1" | ConvertTo-Json -Depth 4)
+    }finally{
+        try{Remove-OldDeploymentEvidence}
+        catch{Write-Warning "Deployment evidence retention failed: $_" -WarningAction Continue}
+    }
 }

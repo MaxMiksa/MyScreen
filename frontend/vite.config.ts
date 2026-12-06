@@ -7,11 +7,7 @@ import { join } from 'node:path'
 
 // https://vite.dev/config/
 function excludeDevelopmentAssets(): Plugin {
-  const developmentOnly = [
-    'aligned-dusk-machine-clean-v1.png', 'aligned-midday-machine-clean-v1.png',
-    'aligned-night-machine-clean-v1.png', 'scene-morning-machine-clean-v1.png',
-    'scene-morph-mask-v7.png', 'scene-motion-prototype.html',
-  ]
+  const developmentOnly = ['scene-morph-mask-v7.png']
   return {
     name: 'exclude-development-assets',
     apply: 'build',
